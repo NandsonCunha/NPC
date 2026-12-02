@@ -1,0 +1,635 @@
+//! O que o app sabe sobre cada servidor (sem nada de interface).
+
+use std::collections::{HashMap, HashSet};
+use std::path::{Path, PathBuf};
+
+use npc_common::Invite;
+use npc_common::identity::{data_dir, write_private};
+use npc_common::protocol::{Channel, ChannelKind, ClientMsg, Message, ServerMsg, User, VoiceMember, Welcome};
+use serde::{Deserialize, Serialize};
+use tokio::sync::mpsc::UnboundedSender;
+
+use crate::net::NetEvent;
+
+#[derive(Debug, Clone, PartialEq)]
+pub enum ConnStatus {
+    Connecting,
+    Online,
+    Offline(String),
+    /// Erro permanente: não tenta mais (banido, convite inválido...).
+    Failed(String),
+}
+
+impl ConnStatus {
+    pub fn key(&self) -> &'static str {
+        match self {
+            ConnStatus::Connecting => "connecting",
+            ConnStatus::Online => "online",
+            ConnStatus::Offline(_) => "offline",
+            ConnStatus::Failed(_) => "failed",
+        }
+    }
+    pub fn detail(&self) -> &str {
+        match self {
+            ConnStatus::Offline(s) | ConnStatus::Failed(s) => s,
+            _ => "",
+        }
+    }
+}
+
+/// O que a interface precisa redesenhar depois de um evento.
+#[derive(Debug, Default, Clone, Copy, PartialEq)]
+pub struct Changed {
+    pub server: bool,
+    pub channels: bool,
+    pub members: bool,
+    /// Mensagens deste canal mudaram.
+    pub messages: Option<i64>,
+}
+
+impl Changed {
+    fn all() -> Self {
+        Self { server: true, channels: true, members: true, messages: None }
+    }
+    pub fn merge(&mut self, o: Changed) {
+        self.server |= o.server;
+        self.channels |= o.channels;
+        self.members |= o.members;
+        if o.messages.is_some() {
+            self.messages = o.messages;
+        }
+    }
+}
+
+pub struct ServerConn {
+    /// Id local (só existe neste app).
+    pub id: u64,
+    pub invite: Invite,
+    pub name: String,
+    pub description: String,
+    pub status: ConnStatus,
+    pub me: Option<User>,
+    pub channels: Vec<Channel>,
+    pub members: Vec<User>,
+    /// Mensagens por canal, em ordem de id (sem as apagadas).
+    pub messages: HashMap<i64, Vec<Message>>,
+    pub has_more: HashMap<i64, bool>,
+    /// Última mensagem lida por canal.
+    pub read: HashMap<i64, i64>,
+    pub current_channel: Option<i64>,
+    /// Canal para a tarefa de rede. `None` = modo demonstração ou desconectado.
+    pub tx: Option<UnboundedSender<ClientMsg>>,
+    /// Ainda entrando pela primeira vez (convite), não está salvo na lista.
+    pub joining: bool,
+    /// Pasta do host, se este servidor roda dentro deste app ("Criar servidor").
+    pub hosted: Option<PathBuf>,
+    /// Quem está em canais de voz agora.
+    pub voice: Vec<VoiceMember>,
+    /// Canal de voz da conexão (pacotes de áudio).
+    pub voice_link: Option<crate::net::VoiceLink>,
+    /// Mudou desde o último salvamento do cache.
+    pub dirty: bool,
+    /// Canais cujo histórico ainda é do cache: o primeiro `History` depois de conectar substitui.
+    stale: HashSet<i64>,
+}
+
+impl ServerConn {
+    pub fn new(id: u64, invite: Invite, name: String) -> Self {
+        Self {
+            id,
+            invite,
+            name,
+            description: String::new(),
+            status: ConnStatus::Connecting,
+            me: None,
+            channels: vec![],
+            members: vec![],
+            messages: HashMap::new(),
+            has_more: HashMap::new(),
+            read: HashMap::new(),
+            current_channel: None,
+            tx: None,
+            joining: false,
+            hosted: None,
+            voice: vec![],
+            voice_link: None,
+            dirty: false,
+            stale: HashSet::new(),
+        }
+    }
+
+    /// Sou o dono deste servidor?
+    pub fn i_am_owner(&self) -> bool {
+        self.me.as_ref().is_some_and(|u| u.is_owner)
+    }
+
+    pub fn online(&self) -> bool {
+        self.status == ConnStatus::Online
+    }
+
+    /// Envia um comando ao host. `false` se estiver offline.
+    pub fn send(&self, msg: ClientMsg) -> bool {
+        self.online() && self.tx.as_ref().is_some_and(|tx| tx.send(msg).is_ok())
+    }
+
+    pub fn member(&self, id: i64) -> Option<&User> {
+        self.members.iter().find(|m| m.id == id)
+    }
+
+    pub fn first_text_channel(&self) -> Option<i64> {
+        self.channels.iter().find(|c| c.kind == ChannelKind::Text).map(|c| c.id)
+    }
+
+    /// Mensagens de outras pessoas, ainda não lidas, num canal.
+    pub fn unread(&self, channel: i64) -> i32 {
+        let read = self.read.get(&channel).copied().unwrap_or(0);
+        let me = self.me.as_ref().map(|u| u.id);
+        let loaded = self
+            .messages
+            .get(&channel)
+            .map(|v| v.iter().filter(|m| m.id > read && Some(m.author_id) != me).count())
+            .unwrap_or(0) as i32;
+        // Tem mensagem nova que ainda não carregou? Mostra pelo menos 1.
+        let last = self.channels.iter().find(|c| c.id == channel).map(|c| c.last_message_id).unwrap_or(0);
+        if loaded == 0
+            && last > read
+            && self.messages.get(&channel).is_none_or(|v| v.last().is_none_or(|m| m.id < last))
+        {
+            return 1;
+        }
+        loaded
+    }
+
+    pub fn any_unread(&self) -> bool {
+        self.channels.iter().filter(|c| c.kind == ChannelKind::Text).any(|c| self.unread(c.id) > 0)
+    }
+
+    /// Marca o canal como lido até a última mensagem e avisa o host.
+    pub fn mark_read(&mut self, channel: i64) -> bool {
+        let Some(last) = self.messages.get(&channel).and_then(|v| v.last()).map(|m| m.id) else { return false };
+        if self.read.get(&channel).copied().unwrap_or(0) >= last {
+            return false;
+        }
+        self.read.insert(channel, last);
+        self.send(ClientMsg::MarkRead { channel_id: channel, message_id: last });
+        true
+    }
+
+    fn apply_welcome(&mut self, w: Welcome) {
+        self.name = w.server.name;
+        self.description = w.server.description;
+        self.me = Some(w.me);
+        self.channels = w.channels;
+        self.members = w.members;
+        self.read = w.read_states.into_iter().map(|r| (r.channel_id, r.last_read_message_id)).collect();
+        self.voice = w.voice;
+        self.status = ConnStatus::Online;
+        if self.current_channel.is_none_or(|c| !self.channels.iter().any(|x| x.id == c)) {
+            self.current_channel = self.first_text_channel();
+        }
+    }
+
+    fn insert_message(&mut self, m: Message) {
+        if let Some(c) = self.channels.iter_mut().find(|c| c.id == m.channel_id) {
+            c.last_message_id = c.last_message_id.max(m.id);
+        }
+        let list = self.messages.entry(m.channel_id).or_default();
+        if m.content.is_none() {
+            list.retain(|x| x.id != m.id);
+            return;
+        }
+        match list.binary_search_by_key(&m.id, |x| x.id) {
+            Ok(i) => list[i] = m,
+            Err(i) => list.insert(i, m),
+        }
+    }
+
+    /// Aplica um evento da rede. Devolve o que mudou.
+    pub fn apply(&mut self, ev: NetEvent) -> Changed {
+        match ev {
+            NetEvent::Connecting => {
+                // Tentando de novo depois de cair: continua mostrando "sem conexão" (com o motivo)
+                // em vez de piscar "conectando" a cada tentativa.
+                if !matches!(self.status, ConnStatus::Offline(_)) {
+                    self.status = ConnStatus::Connecting;
+                }
+                Changed { server: true, ..Default::default() }
+            }
+            NetEvent::Welcome(w) => {
+                self.joining = false;
+                // O histórico vem de novo logo depois. Até lá, mostra o que já tinha (cache);
+                // cada canal é substituído quando o histórico dele chegar, para não ficar buraco.
+                self.apply_welcome(*w);
+                self.messages.retain(|ch, _| self.channels.iter().any(|c| c.id == *ch));
+                self.stale = self.channels.iter().filter(|c| c.kind == ChannelKind::Text).map(|c| c.id).collect();
+                self.dirty = true;
+                Changed::all()
+            }
+            NetEvent::Disconnected(reason) => {
+                self.status = ConnStatus::Offline(reason);
+                for m in &mut self.members {
+                    m.online = false;
+                }
+                self.voice.clear();
+                Changed { server: true, members: true, ..Default::default() }
+            }
+            NetEvent::JoinFailed(reason) | NetEvent::Fatal(reason) => {
+                self.status = ConnStatus::Failed(reason);
+                self.tx = None;
+                Changed { server: true, ..Default::default() }
+            }
+            NetEvent::Msg(msg) => self.apply_msg(msg),
+        }
+    }
+
+    fn apply_msg(&mut self, msg: ServerMsg) -> Changed {
+        if matches!(
+            msg,
+            ServerMsg::MessageCreated(_)
+                | ServerMsg::MessageEdited(_)
+                | ServerMsg::MessageDeleted { .. }
+                | ServerMsg::History { .. }
+                | ServerMsg::MemberJoined(_)
+                | ServerMsg::MemberUpdated(_)
+        ) {
+            self.dirty = true;
+        }
+        match msg {
+            ServerMsg::MessageCreated(m) | ServerMsg::MessageEdited(m) => {
+                let ch = m.channel_id;
+                // Mensagem minha conta como lida
+                if self.me.as_ref().is_some_and(|me| me.id == m.author_id) {
+                    let r = self.read.entry(ch).or_insert(0);
+                    *r = (*r).max(m.id);
+                }
+                self.insert_message(m);
+                Changed { server: true, channels: true, messages: Some(ch), ..Default::default() }
+            }
+            ServerMsg::MessageDeleted { channel_id, message_id } => {
+                if let Some(v) = self.messages.get_mut(&channel_id) {
+                    v.retain(|m| m.id != message_id);
+                }
+                Changed { server: true, channels: true, messages: Some(channel_id), ..Default::default() }
+            }
+            ServerMsg::History { channel_id, messages, has_more } => {
+                if self.stale.remove(&channel_id) {
+                    self.messages.remove(&channel_id);
+                }
+                for m in messages {
+                    self.insert_message(m);
+                }
+                self.has_more.insert(channel_id, has_more);
+                Changed { server: true, channels: true, messages: Some(channel_id), ..Default::default() }
+            }
+            ServerMsg::MemberJoined(u) | ServerMsg::MemberUpdated(u) => {
+                match self.members.iter_mut().find(|m| m.id == u.id) {
+                    Some(m) => *m = u,
+                    None => self.members.push(u),
+                }
+                // Nome mudou: as mensagens mostram o nome novo
+                Changed { members: true, messages: self.current_channel, ..Default::default() }
+            }
+            ServerMsg::VoiceStates(list) => {
+                self.voice = list;
+                Changed { channels: true, members: true, ..Default::default() }
+            }
+            ServerMsg::MemberRemoved { user_id } => {
+                self.members.retain(|m| m.id != user_id);
+                Changed { server: true, members: true, messages: self.current_channel, ..Default::default() }
+            }
+            ServerMsg::Removed { .. } => {
+                if let Some(why) = crate::net::removed_reason(&msg) {
+                    self.status = ConnStatus::Failed(why);
+                }
+                self.tx = None;
+                Changed { server: true, ..Default::default() }
+            }
+            ServerMsg::Presence { user_id, online } => {
+                if let Some(m) = self.members.iter_mut().find(|m| m.id == user_id) {
+                    m.online = online;
+                }
+                Changed { server: true, members: true, ..Default::default() }
+            }
+            // Erros de comando (ex.: mensagem longa demais) são mostrados pela interface
+            ServerMsg::Error { .. }
+            | ServerMsg::InviteCreated { .. }
+            | ServerMsg::Bans(_)
+            | ServerMsg::Pong
+            | ServerMsg::Challenge { .. }
+            | ServerMsg::Welcome(_) => Changed::default(),
+        }
+    }
+}
+
+/// Todos os servidores do app.
+#[derive(Default)]
+pub struct AppData {
+    pub servers: Vec<ServerConn>,
+    next_id: u64,
+}
+
+impl AppData {
+    pub fn new_id(&mut self) -> u64 {
+        self.next_id += 1;
+        self.next_id
+    }
+    pub fn index_of(&self, id: u64) -> Option<usize> {
+        self.servers.iter().position(|s| s.id == id)
+    }
+    pub fn get_mut(&mut self, id: u64) -> Option<&mut ServerConn> {
+        self.servers.iter_mut().find(|s| s.id == id)
+    }
+    /// Já existe um servidor com o mesmo host (mesmo fingerprint)?
+    pub fn find_by_fingerprint(&self, fp: &[u8; 32]) -> Option<usize> {
+        self.servers.iter().position(|s| &s.invite.fingerprint == fp)
+    }
+}
+
+// ---------- Lista de servidores salva em disco ----------
+
+#[derive(Serialize, Deserialize, Debug, Clone, PartialEq)]
+pub struct SavedServer {
+    pub invite: String,
+    pub name: String,
+    /// Pasta do host, se o servidor roda neste app.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub host_dir: Option<PathBuf>,
+}
+
+/// Um arquivo por conta: `servers-<usuário>.json`.
+pub fn servers_path(username: &str) -> PathBuf {
+    data_dir().join(format!("servers-{username}.json"))
+}
+
+pub fn load_servers(username: &str) -> Vec<SavedServer> {
+    std::fs::read_to_string(servers_path(username)).ok().and_then(|t| serde_json::from_str(&t).ok()).unwrap_or_default()
+}
+
+pub fn save_servers(username: &str, data: &AppData) -> anyhow::Result<()> {
+    let list: Vec<SavedServer> = data
+        .servers
+        .iter()
+        .filter(|s| !s.joining && !matches!(s.status, ConnStatus::Failed(_)))
+        .map(|s| SavedServer { invite: s.invite.to_string(), name: s.name.clone(), host_dir: s.hosted.clone() })
+        .collect();
+    write_private(&servers_path(username), serde_json::to_string_pretty(&list)?.as_bytes())
+}
+
+// ---------- Servidores hospedados neste app ----------
+
+/// Onde ficam os servidores criados pelo app: `<dados>/hosts/<id>/`.
+pub fn hosts_root() -> PathBuf {
+    data_dir().join("hosts")
+}
+
+/// Pasta nova (nome aleatório) para um servidor criado agora.
+pub fn new_host_dir() -> PathBuf {
+    let mut raw = [0u8; 6];
+    getrandom::getrandom(&mut raw).expect("sem números aleatórios");
+    hosts_root().join(hex::encode(raw))
+}
+
+/// Apaga a pasta de um servidor hospedado. Só aceita pastas dentro de `hosts_root()`.
+pub fn delete_host_dir(dir: &Path) -> anyhow::Result<()> {
+    let root = hosts_root().canonicalize()?;
+    let dir = dir.canonicalize()?;
+    anyhow::ensure!(dir.starts_with(&root) && dir != root, "pasta fora de {}", root.display());
+    std::fs::remove_dir_all(dir)?;
+    Ok(())
+}
+
+// ---------- Cache local (ver o servidor mesmo com o host desligado) ----------
+
+/// Quantas mensagens por canal ficam no cache.
+const CACHE_MESSAGES: usize = 100;
+
+#[derive(Serialize, Deserialize)]
+struct Cache {
+    name: String,
+    description: String,
+    me: Option<User>,
+    channels: Vec<Channel>,
+    members: Vec<User>,
+    messages: Vec<(i64, Vec<Message>)>,
+    read: Vec<(i64, i64)>,
+}
+
+/// `<dados>/cache/<usuário>/<fingerprint>.bin` (postcard, permissão 600).
+pub fn cache_path(username: &str, fingerprint: &[u8; 32]) -> PathBuf {
+    data_dir().join("cache").join(username).join(format!("{}.bin", hex::encode(&fingerprint[..12])))
+}
+
+impl ServerConn {
+    pub fn save_cache(&mut self, username: &str) -> anyhow::Result<()> {
+        let path = cache_path(username, &self.invite.fingerprint);
+        self.save_cache_to(&path)
+    }
+
+    pub fn save_cache_to(&mut self, path: &Path) -> anyhow::Result<()> {
+        if self.me.is_none() {
+            return Ok(());
+        }
+        let cache = Cache {
+            name: self.name.clone(),
+            description: self.description.clone(),
+            me: self.me.clone(),
+            channels: self.channels.clone(),
+            members: self.members.clone(),
+            messages: self
+                .messages
+                .iter()
+                .map(|(ch, v)| (*ch, v[v.len().saturating_sub(CACHE_MESSAGES)..].to_vec()))
+                .collect(),
+            read: self.read.iter().map(|(a, b)| (*a, *b)).collect(),
+        };
+        if let Some(dir) = path.parent() {
+            std::fs::create_dir_all(dir)?;
+        }
+        write_private(path, &postcard::to_stdvec(&cache)?)?;
+        self.dirty = false;
+        Ok(())
+    }
+
+    /// Mostra o último estado conhecido enquanto conecta. Cache ruim é ignorado.
+    pub fn load_cache(&mut self, username: &str) {
+        let path = cache_path(username, &self.invite.fingerprint);
+        self.load_cache_from(&path);
+    }
+
+    pub fn load_cache_from(&mut self, path: &Path) {
+        let Ok(bytes) = std::fs::read(path) else { return };
+        let Ok(c) = postcard::from_bytes::<Cache>(&bytes) else { return };
+        self.name = c.name;
+        self.description = c.description;
+        self.me = c.me;
+        self.channels = c.channels;
+        self.members = c.members;
+        for m in &mut self.members {
+            m.online = false;
+        }
+        self.messages = c.messages.into_iter().collect();
+        self.read = c.read.into_iter().collect();
+        self.current_channel = self.first_text_channel();
+    }
+}
+
+pub fn delete_cache(username: &str, fingerprint: &[u8; 32]) {
+    let _ = std::fs::remove_file(cache_path(username, fingerprint));
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use npc_common::Identity;
+
+    fn msg(id: i64, ch: i64, author: i64, text: &str) -> Message {
+        Message {
+            id,
+            channel_id: ch,
+            author_id: author,
+            content: Some(text.into()),
+            created_at: 0,
+            edited_at: None,
+            hidden: false,
+        }
+    }
+
+    fn server() -> ServerConn {
+        let inv = Invite { host: "127.0.0.1".into(), port: 7777, code: String::new(), fingerprint: [1; 32] };
+        let mut s = ServerConn::new(1, inv, "x".into());
+        let user = |id, name: &str| User {
+            id,
+            public_key: Identity::generate().public_key(),
+            display_name: name.into(),
+            online: true,
+            is_owner: id == 1,
+            muted_until: None,
+        };
+        s.apply(NetEvent::Welcome(Box::new(Welcome {
+            me: user(1, "Marina"),
+            server: npc_common::protocol::ServerInfo { name: "Os Brabos".into(), description: String::new() },
+            channels: vec![Channel {
+                id: 10,
+                name: "geral".into(),
+                kind: ChannelKind::Text,
+                position: 0,
+                last_message_id: 0,
+            }],
+            members: vec![user(1, "Marina"), user(2, "Lucas")],
+            read_states: vec![],
+            voice: vec![],
+        })));
+        s
+    }
+
+    #[test]
+    fn mensagens_ficam_em_ordem_e_sem_duplicar() {
+        let mut s = server();
+        s.apply(NetEvent::Msg(ServerMsg::MessageCreated(msg(5, 10, 2, "c"))));
+        s.apply(NetEvent::Msg(ServerMsg::History {
+            channel_id: 10,
+            messages: vec![msg(3, 10, 2, "a"), msg(4, 10, 2, "b"), msg(5, 10, 2, "c")],
+            has_more: false,
+        }));
+        let ids: Vec<i64> = s.messages[&10].iter().map(|m| m.id).collect();
+        assert_eq!(ids, [3, 4, 5]);
+    }
+
+    #[test]
+    fn nao_lidas_ignoram_as_minhas() {
+        let mut s = server();
+        s.apply(NetEvent::Msg(ServerMsg::MessageCreated(msg(1, 10, 2, "oi"))));
+        s.apply(NetEvent::Msg(ServerMsg::MessageCreated(msg(2, 10, 2, "tudo bem?"))));
+        assert_eq!(s.unread(10), 2);
+        s.apply(NetEvent::Msg(ServerMsg::MessageCreated(msg(3, 10, 1, "tudo"))));
+        assert_eq!(s.unread(10), 0, "responder marca como lido");
+        s.apply(NetEvent::Msg(ServerMsg::MessageCreated(msg(4, 10, 2, "boa"))));
+        assert_eq!(s.unread(10), 1);
+        s.mark_read(10);
+        assert_eq!(s.unread(10), 0);
+    }
+
+    #[test]
+    fn editar_e_apagar() {
+        let mut s = server();
+        s.apply(NetEvent::Msg(ServerMsg::MessageCreated(msg(1, 10, 2, "oi"))));
+        let mut e = msg(1, 10, 2, "olá");
+        e.edited_at = Some(1);
+        s.apply(NetEvent::Msg(ServerMsg::MessageEdited(e)));
+        assert_eq!(s.messages[&10][0].content.as_deref(), Some("olá"));
+        s.apply(NetEvent::Msg(ServerMsg::MessageDeleted { channel_id: 10, message_id: 1 }));
+        assert!(s.messages[&10].is_empty());
+    }
+
+    #[test]
+    fn cache_mostra_o_ultimo_estado_e_e_substituido_ao_conectar() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("c.bin");
+        let mut s = server();
+        s.apply(NetEvent::Msg(ServerMsg::History {
+            channel_id: 10,
+            messages: vec![msg(1, 10, 2, "a"), msg(2, 10, 2, "b")],
+            has_more: false,
+        }));
+        assert!(s.dirty);
+        s.save_cache_to(&path).unwrap();
+        assert!(!s.dirty);
+
+        // App reaberto: antes de conectar já mostra o cache, com todos offline
+        let mut t = ServerConn::new(1, s.invite.clone(), "?".into());
+        t.load_cache_from(&path);
+        assert_eq!(t.name, "Os Brabos");
+        assert_eq!(t.messages[&10].len(), 2);
+        assert_eq!(t.current_channel, Some(10));
+        assert!(t.members.iter().all(|m| !m.online));
+
+        // Conectou: o Welcome mantém o cache até o histórico novo chegar...
+        let w = Welcome {
+            me: s.me.clone().unwrap(),
+            server: npc_common::protocol::ServerInfo { name: "Os Brabos".into(), description: String::new() },
+            channels: s.channels.clone(),
+            members: s.members.clone(),
+            read_states: vec![],
+            voice: vec![],
+        };
+        t.apply(NetEvent::Welcome(Box::new(w)));
+        assert_eq!(t.messages[&10].len(), 2);
+        // ...e o histórico substitui (a mensagem 1 foi apagada enquanto estava offline)
+        t.apply(NetEvent::Msg(ServerMsg::History {
+            channel_id: 10,
+            messages: vec![msg(2, 10, 2, "b"), msg(3, 10, 2, "c")],
+            has_more: false,
+        }));
+        let ids: Vec<i64> = t.messages[&10].iter().map(|m| m.id).collect();
+        assert_eq!(ids, [2, 3]);
+        // "Carregar anteriores" depois disso só acrescenta
+        t.apply(NetEvent::Msg(ServerMsg::History {
+            channel_id: 10,
+            messages: vec![msg(1, 10, 2, "a")],
+            has_more: false,
+        }));
+        assert_eq!(t.messages[&10].len(), 3);
+    }
+
+    #[test]
+    fn cache_corrompido_e_ignorado() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("c.bin");
+        std::fs::write(&path, b"lixo").unwrap();
+        let mut t = server();
+        t.load_cache_from(&path);
+        assert_eq!(t.name, "Os Brabos");
+    }
+
+    #[test]
+    fn presenca_e_queda() {
+        let mut s = server();
+        s.apply(NetEvent::Msg(ServerMsg::Presence { user_id: 2, online: false }));
+        assert!(!s.member(2).unwrap().online);
+        s.apply(NetEvent::Disconnected("caiu".into()));
+        assert_eq!(s.status, ConnStatus::Offline("caiu".into()));
+        assert!(!s.send(ClientMsg::Ping), "offline não envia");
+        s.apply(NetEvent::Connecting);
+        assert_eq!(s.status, ConnStatus::Offline("caiu".into()), "nova tentativa não pisca \"conectando\"");
+    }
+}

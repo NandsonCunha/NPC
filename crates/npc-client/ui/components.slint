@@ -1,0 +1,355 @@
+import { Theme, Status } from "theme.slint";
+
+export struct ServerItem {
+    name: string,
+    description: string,
+    initials: string,
+    color: color,
+    online: int,
+    unread: bool,
+    status: string,          // online | connecting | offline | failed
+}
+
+export struct ChannelItem {
+    id: int,
+    name: string,
+    kind: string,      // "text" | "voice"
+    unread: int,
+    connected: int,    // pessoas na sala de voz
+}
+
+export struct MessageItem {
+    id: int,
+    author: string,
+    initials: string,
+    color: color,
+    text: string,
+    time: string,
+    mine: bool,
+    grouped: bool,     // mesma pessoa da mensagem anterior: esconde nome/avatar
+    edited: bool,
+    can-edit: bool,    // minha mensagem
+    can-delete: bool,  // minha, ou sou o dono do servidor
+    hidden: bool,      // escrita silenciada: só admins veem (mostrado só para os admins)
+}
+
+export struct MemberItem {
+    id: int,
+    name: string,
+    initials: string,
+    color: color,
+    status: string,    // online | idle | dnd | offline
+    role: string,
+    in-voice: bool,
+    can-moderate: bool,  // sou o dono e esta pessoa não é: posso silenciar/expulsar/banir
+    muted: bool,         // silenciada agora (só os admins sabem)
+}
+
+export struct BanItem {
+    key: string,       // chave pública (hex)
+    name: string,
+    reason: string,
+    date: string,
+}
+
+export struct VoiceParticipant {
+    name: string,
+    initials: string,
+    color: color,
+    speaking: bool,
+    muted: bool,
+    me: bool,
+}
+
+export component Icon inherits Image {
+    in property <color> tint: Theme.text-muted;
+    width: 20px;
+    height: 20px;
+    colorize: tint;
+    image-fit: contain;
+}
+
+export component Avatar inherits Rectangle {
+    in property <string> initials;
+    in property <color> tint: Theme.accent;
+    in property <length> size: 36px;
+    in property <string> status: "";        // vazio = sem bolinha
+    in property <bool> square: false;
+    in property <bool> ring: false;         // contorno de "falando"
+    width: size;
+    height: size;
+
+    Rectangle {
+        border-radius: square ? size * 0.28 : size / 2;
+        background: tint;
+        border-width: ring ? max(2px, size * 0.05) : 0;
+        border-color: Theme.success;
+        Text {
+            text: initials;
+            color: #ffffffee;
+            font-size: size * 0.38;
+            font-weight: 700;
+        }
+    }
+    if status != "": Rectangle {
+        x: size - self.width + 1px;
+        y: size - self.height + 1px;
+        width: max(10px, size * 0.3);
+        height: self.width;
+        border-radius: self.width / 2;
+        background: Status.color(status);
+        border-width: 2px;
+        border-color: Theme.sidebar;
+    }
+}
+
+// Item de lista clicável (servidor, canal, opção)
+export component NavItem inherits Rectangle {
+    in property <string> label;
+    in property <image> icon;
+    in property <bool> has-icon: false;
+    in property <bool> active: false;
+    in property <bool> danger: false;
+    in property <int> badge: 0;
+    in property <length> font-size: Theme.font-base;
+    callback clicked();
+
+    height: 36px;
+    border-radius: 6px;
+    background: active ? Theme.selected : (ta.has-hover ? Theme.hover : transparent);
+    animate background { duration: 90ms; }
+
+    ta := TouchArea {
+        mouse-cursor: pointer;
+        clicked => { root.clicked(); }
+    }
+    HorizontalLayout {
+        padding-left: 10px;
+        padding-right: 10px;
+        spacing: 8px;
+        if has-icon: Icon {
+            y: (parent.height - self.height) / 2;
+            source: icon;
+            width: 18px;
+            height: 18px;
+            tint: danger ? Theme.danger : (active ? Theme.teal : Theme.text-faint);
+        }
+        Text {
+            text: label;
+            vertical-alignment: center;
+            font-size: font-size;
+            font-weight: active || badge > 0 ? 600 : 400;
+            color: danger ? Theme.danger : (active ? Theme.teal : (badge > 0 ? Theme.text : Theme.text-muted));
+            overflow: elide;
+            horizontal-stretch: 1;
+        }
+        if badge > 0: Rectangle {
+            y: (parent.height - self.height) / 2;
+            height: 18px;
+            width: max(18px, badge-text.preferred-width + 10px);
+            border-radius: 9px;
+            background: Theme.danger;
+            badge-text := Text {
+                text: badge > 99 ? "99+" : badge;
+                font-size: 11px;
+                font-weight: 700;
+                color: #ffffff;
+            }
+        }
+    }
+}
+
+export component SectionTitle inherits Text {
+    font-size: 11px;
+    font-weight: 700;
+    letter-spacing: 0.6px;
+    color: Theme.text-faint;
+}
+
+// Botão redondo com ícone (controles da call, barra superior)
+export component IconButton inherits Rectangle {
+    in property <image> icon;
+    in property <bool> toggled: false;     // ex.: microfone mutado
+    in property <bool> danger: false;
+    in property <length> size: 40px;
+    in property <string> tooltip;
+    callback clicked();
+
+    width: size;
+    height: size;
+    border-radius: size / 2;
+    background: danger ? Theme.danger
+        : toggled ? Theme.danger.with-alpha(0.22)
+        : ta.has-hover ? Theme.hover : Theme.elevated;
+    animate background { duration: 90ms; }
+
+    ta := TouchArea {
+        mouse-cursor: pointer;
+        clicked => { root.clicked(); }
+    }
+    Icon {
+        source: icon;
+        width: size * 0.48;
+        height: size * 0.48;
+        tint: danger ? #ffffff : (toggled ? Theme.danger : Theme.text);
+    }
+    if tooltip != "" && ta.has-hover: Rectangle {
+        y: -32px;
+        height: 26px;
+        width: tip.preferred-width + 16px;
+        border-radius: 6px;
+        background: Theme.topbar;
+        tip := Text { text: tooltip; color: Theme.text; font-size: Theme.font-small; }
+    }
+}
+
+export component Button inherits Rectangle {
+    in property <string> text;
+    in property <image> icon;
+    in property <bool> has-icon: false;
+    in property <bool> primary: false;
+    in property <bool> danger: false;
+    in property <bool> enabled: true;
+    callback clicked();
+
+    height: 38px;
+    min-width: lay.preferred-width;
+    border-radius: Theme.radius;
+    opacity: enabled ? 1 : 0.5;
+    background: danger ? (ta.has-hover ? Theme.danger.darker(0.15) : Theme.danger)
+        : primary ? (ta.has-hover ? Theme.accent.darker(0.15) : Theme.accent)
+        : (ta.has-hover ? Theme.hover : Theme.elevated);
+
+    ta := TouchArea {
+        enabled: root.enabled;
+        mouse-cursor: pointer;
+        clicked => { root.clicked(); }
+    }
+    lay := HorizontalLayout {
+        padding-left: 16px;
+        padding-right: 16px;
+        spacing: 8px;
+        alignment: center;
+        if has-icon: Icon {
+            y: (parent.height - self.height) / 2;
+            source: icon;
+            width: 16px;
+            height: 16px;
+            tint: primary || danger ? Theme.on-accent : Theme.text;
+        }
+        Text {
+            text: root.text;
+            vertical-alignment: center;
+            font-weight: 600;
+            color: primary || danger ? Theme.on-accent : Theme.text;
+        }
+    }
+}
+
+// Campo de texto com placeholder
+export component Field inherits Rectangle {
+    in property <string> placeholder;
+    in-out property <string> text <=> input.text;
+    in property <bool> read-only: false;
+    in property <string> font-family;
+    in property <bool> password: false;
+    callback accepted(string);
+
+    height: 42px;
+    border-radius: Theme.radius;
+    background: Theme.elevated;
+    border-width: 1px;
+    border-color: input.has-focus ? Theme.accent : transparent;
+
+    public function focus-input() { input.focus(); }
+    public function copy-all() { input.select-all(); input.copy(); input.clear-selection(); }
+
+    // Área recortada: texto maior que o campo rola para acompanhar o cursor
+    Rectangle {
+        x: 12px;
+        width: parent.width - 24px;
+        height: parent.height;
+        clip: true;
+        property <length> scroll: 0px;
+        input := TextInput {
+            x: min(0px, max(parent.width - self.width - 2px, parent.scroll));
+            width: max(parent.width - 2px, self.preferred-width);
+            height: parent.height;
+            cursor-position-changed(pos) => {
+                if pos.x + parent.scroll < 0px {
+                    parent.scroll = -pos.x;
+                } else if pos.x + parent.scroll > parent.width - 2px {
+                    parent.scroll = parent.width - 2px - pos.x;
+                }
+            }
+            vertical-alignment: center;
+            color: Theme.text;
+            selection-background-color: Theme.accent.with-alpha(0.4);
+            font-size: Theme.font-base;
+            font-family: root.font-family;
+            read-only: root.read-only;
+            input-type: root.password ? InputType.password : InputType.text;
+            single-line: true;
+            accepted => { root.accepted(self.text); }
+        }
+    }
+    if input.text == "": Text {
+        x: 12px;
+        text: placeholder;
+        color: Theme.text-faint;
+        vertical-alignment: center;
+        height: parent.height;
+    }
+}
+
+// Seletor segmentado (tema, status)
+export component Segmented inherits Rectangle {
+    in property <[string]> options;
+    in-out property <int> current: 0;
+    callback changed(int);
+
+    height: 38px;
+    border-radius: Theme.radius;
+    background: Theme.elevated;
+
+    HorizontalLayout {
+        padding: 3px;
+        spacing: 3px;
+        for opt[i] in options: Rectangle {
+            border-radius: Theme.radius - 2px;
+            background: i == current ? Theme.accent : (sta.has-hover ? Theme.hover : transparent);
+            animate background { duration: 90ms; }
+            sta := TouchArea {
+                mouse-cursor: pointer;
+                clicked => { current = i; changed(i); }
+            }
+            Text {
+                text: opt;
+                font-weight: i == current ? 600 : 400;
+                color: i == current ? Theme.on-accent : Theme.text-muted;
+            }
+        }
+    }
+}
+
+export component Switch inherits Rectangle {
+    in-out property <bool> checked: false;
+    callback toggled(bool);
+    width: 40px;
+    height: 22px;
+    border-radius: 11px;
+    background: checked ? Theme.accent : Theme.border;
+    animate background { duration: 120ms; }
+    Rectangle {
+        x: checked ? parent.width - self.width - 3px : 3px;
+        animate x { duration: 120ms; easing: ease-out; }
+        width: 16px;
+        height: 16px;
+        border-radius: 8px;
+        background: #ffffff;
+    }
+    TouchArea {
+        mouse-cursor: pointer;
+        clicked => { checked = !checked; toggled(checked); }
+    }
+}

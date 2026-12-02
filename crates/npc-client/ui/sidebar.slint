@@ -1,0 +1,209 @@
+import { Theme } from "theme.slint";
+import { AppState } from "state.slint";
+import { Avatar, NavItem, SectionTitle, Icon } from "components.slint";
+
+// Lista de servidores (layout 1)
+component ServerList inherits VerticalLayout {
+    spacing: 4px;
+    SectionTitle { text: "SERVIDORES"; }
+    Rectangle { height: 4px; }
+    for s[i] in AppState.servers: Rectangle {
+        height: 48px;
+        border-radius: Theme.radius;
+        background: i == AppState.current-server ? Theme.selected : (ta.has-hover ? Theme.hover : transparent);
+        ta := TouchArea {
+            mouse-cursor: pointer;
+            clicked => { AppState.open-server(i); }
+        }
+        HorizontalLayout {
+            padding-left: 8px;
+            padding-right: 8px;
+            spacing: 10px;
+            Avatar {
+                y: (parent.height - self.height) / 2;
+                initials: s.initials;
+                tint: s.color;
+                size: 34px;
+                square: true;
+            }
+            VerticalLayout {
+                alignment: center;
+                Text {
+                    text: s.name;
+                    font-size: 15px;
+                    font-weight: s.unread ? 700 : 500;
+                    color: s.unread ? Theme.text : Theme.text-muted;
+                    overflow: elide;
+                }
+                Text {
+                    text: s.status == "online" ? s.online + " online"
+                        : s.status == "connecting" ? "Conectando..."
+                        : s.status == "offline" ? "Offline, tentando de novo"
+                        : "Erro de conexão";
+                    font-size: Theme.font-small;
+                    color: s.status == "online" ? Theme.text-faint
+                        : s.status == "connecting" ? Theme.warning : Theme.danger;
+                }
+            }
+            if s.unread: Rectangle {
+                y: (parent.height - self.height) / 2;
+                width: 8px;
+                height: 8px;
+                border-radius: 4px;
+                background: Theme.text;
+            }
+        }
+    }
+    Rectangle { height: 8px; }
+    NavItem {
+        label: "Criar servidor";
+        icon: @image-url("icons/plus.svg");
+        has-icon: true;
+        clicked => { AppState.dialog = "create"; }
+    }
+    NavItem {
+        label: "Entrar com convite";
+        icon: @image-url("icons/link.svg");
+        has-icon: true;
+        clicked => { AppState.dialog = "join"; }
+    }
+}
+
+// Canais do servidor (layouts 2 e 3)
+component ChannelList inherits VerticalLayout {
+    spacing: 2px;
+    Text {
+        text: AppState.servers[AppState.current-server].name;
+        font-size: Theme.font-title;
+        font-weight: 700;
+        color: Theme.teal;
+        overflow: elide;
+    }
+    Text {
+        text: AppState.servers[AppState.current-server].description;
+        color: Theme.text-muted;
+        wrap: word-wrap;
+    }
+    Rectangle { height: 18px; }
+
+    SectionTitle { text: "CANAIS DE TEXTO"; }
+    Rectangle { height: 4px; }
+    for c in AppState.text-channels: NavItem {
+        height: 34px;
+        label: c.name;
+        icon: @image-url("icons/hash.svg");
+        has-icon: true;
+        badge: c.unread;
+        active: c.id == AppState.current-channel;
+        clicked => { AppState.open-channel(c.id); }
+    }
+
+    Rectangle { height: 14px; }
+    SectionTitle { text: "CANAIS DE VOZ"; }
+    Rectangle { height: 4px; }
+    for c in AppState.voice-channels: VerticalLayout {
+        property <bool> joined: AppState.voice-server == AppState.current-server && AppState.voice-channel == c.id;
+        NavItem {
+            height: 34px;
+            label: c.name;
+            icon: @image-url("icons/volume.svg");
+            has-icon: true;
+            active: joined;
+            clicked => { AppState.join-voice(c.id); }
+        }
+        // Quem está na sala
+        if joined: VerticalLayout {
+            padding-left: 30px;
+            spacing: 2px;
+            for p in AppState.participants: HorizontalLayout {
+                height: 26px;
+                spacing: 8px;
+                Avatar {
+                    y: (parent.height - self.height) / 2;
+                    initials: p.initials;
+                    tint: p.color;
+                    size: 20px;
+                    ring: p.speaking && !p.muted;
+                }
+                Text {
+                    text: p.name;
+                    vertical-alignment: center;
+                    font-size: 13px;
+                    color: p.speaking && !p.muted ? Theme.text : Theme.text-muted;
+                }
+                if p.muted: Icon {
+                    y: (parent.height - self.height) / 2;
+                    source: @image-url("icons/mic-off.svg");
+                    width: 14px;
+                    height: 14px;
+                    tint: Theme.danger;
+                }
+            }
+        }
+        if !joined && c.connected > 0: Text {
+            x: 38px;
+            text: c.connected + (c.connected == 1 ? " pessoa" : " pessoas");
+            font-size: Theme.font-small;
+            color: Theme.text-faint;
+        }
+    }
+}
+
+export component Sidebar inherits Rectangle {
+    background: Theme.sidebar;
+
+    VerticalLayout {
+        padding: 16px;
+        padding-top: 20px;
+        spacing: 4px;
+
+        Flickable {
+            vertical-stretch: 1;
+            content-height: content.preferred-height;
+            content := VerticalLayout {
+                width: parent.width;
+                alignment: start;
+                if AppState.current-server < 0: ServerList { }
+                if AppState.current-server >= 0: ChannelList { }
+            }
+        }
+
+        // Card "conectado na voz" quando estiver em outro servidor/página
+        if AppState.voice-channel >= 0 && AppState.voice-server != AppState.current-server: Rectangle {
+            height: 52px;
+            border-radius: Theme.radius;
+            background: Theme.elevated;
+            TouchArea {
+                mouse-cursor: pointer;
+                clicked => { AppState.open-server(AppState.voice-server); }
+            }
+            HorizontalLayout {
+                padding: 10px;
+                spacing: 8px;
+                Icon { y: (parent.height - self.height) / 2; source: @image-url("icons/volume.svg"); tint: Theme.success; }
+                VerticalLayout {
+                    alignment: center;
+                    Text { text: "Voz conectada"; color: Theme.success; font-weight: 600; font-size: 13px; }
+                    Text { text: AppState.voice-channel-name; color: Theme.text-muted; font-size: Theme.font-small; overflow: elide; }
+                }
+            }
+        }
+
+        Rectangle { height: 8px; }
+        if AppState.current-server >= 0: NavItem {
+            label: "Servidores";
+            icon: @image-url("icons/grid.svg");
+            has-icon: true;
+            font-size: 15px;
+            clicked => { AppState.go-home(); }
+        }
+        NavItem {
+            label: "Sair";
+            icon: @image-url("icons/log-out.svg");
+            has-icon: true;
+            danger: true;
+            font-size: 15px;
+            clicked => { AppState.quit(); }
+        }
+    }
+}

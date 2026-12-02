@@ -1,0 +1,61 @@
+// Tema do NPC.
+// Escuro = Tokyo Night · Claro = Tokyo Night Day (https://github.com/folke/tokyonight.nvim)
+import { Palette } from "std-widgets.slint";
+
+export global Theme {
+    // 0 = seguir o sistema, 1 = escuro, 2 = claro
+    in-out property <int> mode: 0;
+    out property <bool> dark: mode == 1 || (mode == 0 && Palette.color-scheme != ColorScheme.light);
+
+    // Superfícies (do mais escuro ao mais claro no tema escuro)
+    out property <color> topbar:     dark ? #16161e : #c4c8da;
+    out property <color> sidebar:    dark ? #1a1b26 : #d0d5e3;
+    out property <color> surface:    dark ? #1f2335 : #e1e2e7;   // área do chat
+    out property <color> panel:      dark ? #24283b : #d6d9e4;   // painel direito
+    out property <color> elevated:   dark ? #292e42 : #c8ccdc;   // inputs, cards, tiles
+    out property <color> hover:      dark ? #2f3549 : #bfc4d8;
+    out property <color> selected:   dark ? #364a82 : #b7c1e3;
+    out property <color> border:     dark ? #3b4261 : #a8aecb;
+    out property <color> overlay:    dark ? #000000a0 : #3760bf40;
+
+    // Texto
+    out property <color> text:       dark ? #c0caf5 : #3760bf;
+    out property <color> text-muted: dark ? #a9b1d6 : #6172b0;
+    out property <color> text-faint: dark ? #565f89 : #8990b3;
+
+    // Destaques
+    out property <color> accent:     dark ? #7aa2f7 : #2e7de9;   // azul
+    out property <color> teal:       dark ? #73daca : #118c74;   // selecionado (como no layout)
+    out property <color> danger:     dark ? #f7768e : #f52a65;   // "Sair"
+    out property <color> success:    dark ? #9ece6a : #587539;   // online / falando
+    out property <color> warning:    dark ? #e0af68 : #8c6c3e;   // ausente
+    out property <color> on-accent:  dark ? #1a1b26 : #ffffff;
+
+    // Balões de mensagem
+    out property <color> bubble-mine:      dark ? #3d59a1 : #2e7de9;
+    out property <color> bubble-mine-text: dark ? #e6ebff : #ffffff;
+    out property <color> bubble-other:     dark ? #292e42 : #f4f5f8;
+
+    // Medidas
+    out property <length> radius: 8px;
+    out property <length> font-small: 12px;
+    out property <length> font-base: 14px;
+    out property <length> font-large: 18px;
+    out property <length> font-title: 22px;
+}
+
+// Cor do indicador de status
+export global Status {
+    public pure function color(status: string) -> color {
+        if status == "online" { return Theme.success; }
+        if status == "idle" { return Theme.warning; }
+        if status == "dnd" { return Theme.danger; }
+        return Theme.text-faint;
+    }
+    public pure function label(status: string) -> string {
+        if status == "online" { return "Online"; }
+        if status == "idle" { return "Ausente"; }
+        if status == "dnd" { return "Não perturbe"; }
+        return "Invisível";
+    }
+}

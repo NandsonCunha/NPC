@@ -1,0 +1,334 @@
+# NPC — Node Private Chat
+
+Alternativa privada ao Discord, feita para rodar **leve**, ao lado de jogos, num PC modesto.
+**Sem servidor central:** cada servidor do NPC roda na máquina de quem o criou.
+
+---
+
+## 1. Princípios do projeto
+
+1. **App nativo e leve.** Nada de navegador nem Electron. Meta: menos de 80 MB de RAM e CPU perto de 0% em idle.
+2. **Descentralizado.** O desenvolvedor não hospeda nada. Cada dono de servidor hospeda o próprio servidor e é responsável pelo conteúdo dele (modelo TeamSpeak/Mumble).
+3. **Privado.** Conexões sempre cifradas e sem contas centrais.
+4. **Grupo pequeno.** Foco em amigos (dezenas de usuários por servidor).
+5. **Simples antes de completo.** Primeiro o MVP, o resto depois.
+
+---
+
+## 2. Decisões técnicas
+
+> Status: ✅ decidido · 🟡 proposto (aguardando confirmação) · ❌ descartado
+
+| # | Tema | Decisão | Status |
+|---|------|---------|--------|
+| D1 | Cliente no navegador / Electron / Tauri | Pesado demais para jogar ao mesmo tempo | ❌ |
+| D2 | Linguagem (cliente + servidor) | **Rust** | ✅ |
+| D3 | Interface gráfica | **Slint** | ✅ |
+| D4 | Banco de dados | **SQLite** (via `sqlx`) no host; SQLite local no cliente como cache | ✅ |
+| D5 | Modelo de hospedagem | Servidor roda **na máquina do dono** (embutido no app ou como binário headless) | ✅ |
+| D6 | Transporte cliente ↔ host | **QUIC** (`quinn`): conexão UDP cifrada (TLS 1.3) para texto, presença e sinalização da voz. Um stream bidirecional de controle, frames `[u32 tamanho][postcard]` | ✅ |
+| D7 | Voz | **P2P mesh** entre os participantes, com **Opus**. O host não participa do áudio. | ✅ |
+| D8 | Fallback de voz | Se um par não conseguir P2P direto, **só aquele par** passa pelo host (relay). coturn descartado. | ✅ |
+| D14 | Compartilhamento de tela (futuro) | Mesma conexão P2P da voz. **H.264 com encoder de hardware** (VAAPI/NVENC/QSV, incluindo GPUs **integradas**), codificado uma vez e enviado a cada espectador. Captura via PipeWire (Wayland) ou X11. Padrão 720p30 / ~1,5 Mbps, até ~4 espectadores. Sem encoder de hardware: fallback para 720p15 em software. | 🟡 |
+| D13 | Biblioteca de voz P2P | **`str0m`** (WebRTC nativo em Rust, sem navegador): ICE + DTLS-SRTP. O host também faz o papel de servidor STUN. | 🟡 |
+| D9 | Arquivos e imagens | Salvos no **disco** do host (pasta `uploads/`), e o banco guarda só o caminho e os metadados. Limite de tamanho, imagens convertidas para WebP. Texto: ~300 bytes por mensagem. | 🟡 |
+| D10 | Identidade | **Ed25519 calculado a partir de usuário + senha**: `Argon2id(senha, salt = SHA-256("npc-login-v1" ‖ usuário))`, 64 MiB, 3 passadas (~0,27 s). Senha: mínimo 10 caracteres, com letra, número e símbolo, sem conter o usuário. Sem frase nem arquivo de backup: o login é o backup. Login no host por desafio assinado. | ✅ |
+| D11 | Alcançabilidade do host | IPv6 direto → abertura automática de porta (UPnP/NAT-PMP) → redirecionamento manual → (futuro) hole punching | 🟡 |
+| D12 | Segurança da conexão | Certificado autoassinado do host, com **fingerprint SHA-256 embutido no convite** (sem precisar de domínio nem CA). A assinatura de login inclui esse fingerprint, para não poder ser reaproveitada em outro host. | ✅ |
+
+### D2/D3/D4 — Rust + Slint + SQLite
+- **Rust:** sem garbage collector, ótimo para áudio (`cpal` + `opus`), executável único, mesma linguagem no cliente e no host.
+- **Slint:** interface nativa que só redesenha quando algo muda, então não disputa a GPU com o jogo.
+- **SQLite:** um arquivo só, zero configuração, ideal para rodar no PC do dono.
+
+### D5 — Servidor na máquina do dono
+- Clicar em "Criar servidor" no app inicia um **host embutido** em segundo plano.
+- Também haverá um binário **`npc-host` headless** (sem interface), para quem quiser deixar ligado 24/7 num Raspberry Pi ou numa VPS própria.
+- Consequência: **o servidor só fica online enquanto a máquina do dono estiver ligada.**
+- O desenvolvedor do NPC não armazena nem trafega nenhum conteúdo.
+
+### D6 — QUIC para o texto
+- Cada cliente abre uma conexão QUIC com o host: mensagens, presença e a sinalização das chamadas.
+- É UDP cifrado (TLS 1.3) e funciona bem com NAT.
+
+### D7/D8/D13 — Voz P2P mesh (decidido)
+**Motivo:** a qualidade da chamada não pode depender de o PC ou a internet do dono serem fracos. O host só apresenta os participantes uns aos outros e sai do caminho.
+- Cada participante envia o próprio áudio direto para os outros (N − 1 streams).
+- Custo por pessoa numa sala de 8: upload de ~7 × 40 kbps = **~280 kbps**, e decodificar 7 streams Opus (CPU irrisória).
+- O dono do servidor **nem precisa estar na chamada**, e o PC dele não processa áudio.
+- **Criptografia ponta a ponta** (DTLS-SRTP): nem o host ouve o áudio.
+- **Conexão:** o host troca os endereços dos participantes (sinalização + STUN), e eles fazem hole punching UDP entre si.
+- **Fallback:** se um par específico não conseguir conexão direta (CGNAT dos dois lados, por exemplo), só esse par passa pelo host. O resto continua direto.
+- **Limite:** salas de voz com até ~8 a 10 pessoas. Vídeo e tela, no futuro, com menos pessoas.
+- Ponto de atenção: em P2P, cada participante vê o IP dos outros na chamada.
+
+### D10 — Identidade sem servidor central
+- Na primeira execução, o app gera um par de chaves. A chave pública é a "conta".
+- Ao entrar num servidor, o cliente prova que tem a chave (desafio assinado). Não há senha para vazar.
+- **Recuperação:** entrar com o mesmo usuário e senha em qualquer PC recria a mesma chave. Trocar a senha = outra conta. *(A ideia das 12 palavras foi descartada: ninguém guardaria.)*
+- Nome e avatar são enviados para cada servidor em que o usuário entra.
+
+### D11 — Como os amigos alcançam o host
+| Situação da rede do dono | Solução |
+|---|---|
+| Tem IPv6 (comum no Brasil hoje) | Conexão direta, sem configurar nada |
+| IPv4 com roteador que aceita UPnP | O app abre a porta sozinho |
+| IPv4 sem UPnP | Redirecionamento manual de porta no roteador |
+| **CGNAT** (comum em operadoras brasileiras) | Só IPv6, uma VPN mesh (Tailscale/ZeroTier) ou, no futuro, um serviço opcional de rendezvous |
+
+> **Máquina de desenvolvimento (2026-11-30):** sem IPv6 público, mas com Tailscale ativo. O host deve aceitar conexões em qualquer interface, incluindo a do Tailscale (`100.x`), para os testes iniciais.
+
+### D12 — Convite
+Formato proposto: `npc://<endereço>:<porta>/<código>#<fingerprint-do-host>`
+- O fingerprint garante que você está falando com o host certo (evita ataque man-in-the-middle) sem precisar de domínio nem certificado pago.
+
+### Arquitetura
+```
+   PC do dono do servidor
+  ┌──────────────────────────────┐
+  │  App NPC (cliente Slint)     │
+  │      +                       │
+  │  Host NPC embutido           │
+  │   - QUIC (texto + sinalização)│
+  │   - STUN                     │
+  │   - SQLite                   │
+  │   - uploads/                 │
+  └───▲───────────▲──────────▲───┘
+      │ QUIC      │ QUIC     │ QUIC     (texto)
+  ┌───┴────┐  ┌───┴────┐ ┌───┴────┐
+  │Amigo A │◄►│Amigo B │◄►│Amigo C │    (voz P2P direta)
+  └───▲────┘  └────────┘ └───▲────┘
+      └──────────────────────┘
+```
+Um cliente pode estar conectado a **vários hosts** ao mesmo tempo (a lista de servidores na lateral, como no Discord).
+
+---
+
+## 3. Banco de dados
+
+> Convenções: IDs são `INTEGER` autoincremento (cada host tem o próprio banco, então não há conflito). Datas são `INTEGER` em Unix milissegundos. Chaves públicas são `BLOB` de 32 bytes.
+
+### 3.1 Host (`npc-host.db`), um banco por servidor ✅
+
+#### P0 (MVP)
+| Tabela | Para que serve | Colunas principais |
+|---|---|---|
+| `server_info` | Dados do servidor (uma linha só) | `name`, `description`, `icon_path`, `owner_public_key`, `created_at` |
+| `users` | Membros que já entraram | `id`, `public_key` (único), `display_name`, `avatar_path`, `joined_at`, `last_seen_at` |
+| `channels` | Canais de texto e voz | `id`, `name`, `kind` (`text`/`voice`), `position`, `created_at` |
+| `messages` | Mensagens dos canais | `id`, `channel_id`, `author_id`, `content`, `created_at`, `edited_at`, `deleted_at` |
+| `invites` | Convites `npc://` | `code`, `created_by`, `created_at`, `expires_at`, `max_uses`, `uses` |
+| `bans` | Usuários banidos | `public_key`, `banned_by`, `reason`, `created_at` |
+| `read_states` | Onde cada um parou de ler (contador de não lidas) | `user_id`, `channel_id`, `last_read_message_id` |
+
+Observações:
+- `messages.deleted_at`: ao apagar, o `content` vira `NULL` (o texto some de verdade), mas a linha fica para os clientes saberem que precisam apagar do cache.
+- `bans` usa `public_key`, não `user_id`, para impedir que a pessoa volte e crie outro cadastro com a mesma chave.
+- Índice essencial: `messages(channel_id, id)`, para carregar o histórico de um canal rápido.
+
+#### P1
+| Tabela | Para que serve |
+|---|---|
+| `categories` | Agrupar canais (`channels.category_id`) |
+| `roles` | Cargos: nome, cor, posição, permissões (bitmask) |
+| `user_roles` | Quais cargos cada usuário tem |
+| `channel_overrides` | Permissão por canal (canais privados) |
+| `attachments` | Arquivos de uma mensagem: `message_id`, `file_path`, `mime`, `size`, `width`, `height` |
+| `reactions` | `message_id`, `user_id`, `emoji` |
+| `dm_channels` / `dm_members` | DMs 1:1 e em grupo entre membros do servidor |
+| `messages.reply_to_id` | Coluna nova para respostas (reply) |
+
+#### P2
+`pins`, `custom_emojis`, `audit_log`, `threads`, `webhooks`, e busca de texto completo (FTS5 do SQLite).
+
+### 3.2 Cliente, cache local ✅
+
+> **Decisão do M4:** o cliente **não** usa SQLite. O host é a fonte da verdade e, ao conectar, manda o histórico de novo; o cliente só precisa mostrar o último estado enquanto conecta ou com o host desligado. Por isso o cache é um arquivo pequeno por servidor (`cache/<usuário>/<fingerprint>.bin`, postcard, permissão 600) com nome, canais, membros e as **últimas 100 mensagens de cada canal**. É salvo a cada 30 s (se mudou) e ao fechar o app. Ao conectar, cada canal do cache é substituído pelo histórico novo do host (assim mensagens apagadas offline somem). Mantém o app leve (sem um segundo banco). A lista de servidores fica em `servers-<usuário>.json`.
+>
+> A tabela abaixo era o plano original; fica como referência se um dia o cache precisar de busca.
+
+| Tabela | Prioridade | Para que serve |
+|---|---|---|
+| `servers` | P0 | Hosts que eu conheço: `address`, `port`, `fingerprint`, `name`, `my_user_id`, `position` |
+| `cached_channels` | P0 | Lista de canais de cada servidor, para abrir o app rápido |
+| `cached_messages` | P0 | Últimas mensagens de cada canal (histórico offline) |
+| `settings` | P0 | Preferências (chave/valor): dispositivo de áudio, tema etc. |
+| `user_volumes` | P1 | Volume por usuário nas chamadas |
+
+> A **chave privada** da identidade **não** fica no banco: ela fica num arquivo separado com permissão `600` (`~/.local/share/npc/identity.key`).
+
+---
+
+## 3.5 Interface (cliente)
+
+Baseada no layout de referência (2026-11-30, `docs/design/`): barra superior (logo + avatar), lateral esquerda (servidores ou canais, com "Servidores" e "Sair" no rodapé), chat no centro e painel direito (membros e opções, ou a call com os tiles e os controles).
+
+| Tela | Status |
+|---|---|
+| Início: lista de servidores, criar e entrar com convite | ✅ mock |
+| Servidor: canais de texto e voz, chat, membros, opções | ✅ mock |
+| Call: tiles 2×2, quem está falando, mutar, ensurdecer, tela, sair | ✅ mock (voz simulada) |
+| Login (usuário + senha) e Perfil: nome, bio, status, cor, conta (@usuário, fingerprint, sair da conta), tema, opções de voz | ✅ |
+| Diálogos: criar servidor, entrar com convite | ✅ mock |
+
+- **Temas:** Sistema / Escuro (**Tokyo Night**) / Claro (**Tokyo Night Day**). As cores ficam em `crates/npc-client/ui/theme.slint`.
+- **Código:** `crates/npc-client/ui/*.slint` (interface), `crates/npc-client/src/main.rs` (eventos) e `crates/npc-client/src/mock.rs` (dados de exemplo).
+- **Rodar:** `cargo run -p npc-client` (use `--release` para medir o consumo real).
+- **Dev:** `NPC_DEMO=server,voice,profile,light` abre a interface num estado específico; `NPC_SNAPSHOT=arquivo.ppm` renderiza fora da tela, sem abrir janela.
+- **Versão:** Slint fixado em `~1.18` (a 1.19 exige Rust 1.95; o sistema tem 1.92).
+
+## 3.6 Host (servidor) — como usar
+
+```
+cargo build --release -p npc-host
+./target/release/npc-host init --name "Os Brabos" --description "Jogatina"   # você vira o dono
+./target/release/npc-host run                                               # porta 7777 (UDP)
+./target/release/npc-host invite --uses 5 --hours 24                        # gera npc://...
+./target/release/npc-host info
+```
+- Pasta: `~/.local/share/npc/host/` (permissão 700): `host.db`, `host.crt`, `host.key` (600).
+- O convite usa sozinho o melhor endereço: Tailscale (`100.x`) → IPv6 global → IP da rede local. Para trocar: `--address`.
+- Regras do host: o dono entra sem convite; um membro antigo volta sem convite; convites expiram e se esgotam; banidos são recusados mesmo com convite; só o autor edita; autor ou dono apagam; limite de 10 comandos de uma vez, recarregando 5 por segundo.
+- Consumo medido (release, parado): **~9,6 MB de RAM**, ~0% de CPU, binário de 8 MB.
+- Testes: `cargo test --workspace` (12 testes, incluindo ponta a ponta com QUIC real).
+
+---
+
+## 4. Funcionalidades
+
+> Prioridade: **P0** = MVP · **P1** = logo depois · **P2** = futuro
+
+### Identidade
+- [ ] P0: gerar identidade local (par de chaves) na primeira execução
+- [ ] P0: perfil (nome de exibição, avatar)
+- [x] P0: login por usuário + senha (recupera a conta em qualquer PC)
+- [ ] P1: status (online, ausente, não perturbe, invisível)
+- [ ] P2: status personalizado e apelido por servidor
+
+### Servidores (host)
+- [x] P0: criar servidor (inicia o host embutido; o dono entra direto, sem convite)
+- [x] P0: convites por link `npc://` (expiração 1 dia / 7 dias / nunca; limite de usos só no protocolo)
+- [x] P0: entrar em servidores de outras pessoas, com vários ao mesmo tempo
+- [x] P0: apagar servidor (só o dono, no PC que hospeda)
+- [x] P0: lista de membros, kick e ban (dono; desbanir em "Banidos")
+- [x] P0: abertura automática de porta (UPnP) e suporte a IPv6 · NAT-PMP/PCP ainda não
+- [x] P1: binário `npc-host` headless (24/7)
+- [ ] P1: categorias de canais
+- [ ] P2: hole punching / rendezvous opcional (para CGNAT)
+
+### Canais
+- [x] P0: canais de texto
+- [ ] P1: canais de voz (relay pelo host)
+- [ ] P1: canais privados (permissão por canal)
+- [ ] P2: threads, fórum, anúncios
+
+### Mensagens
+- [x] P0: enviar e receber em tempo real
+- [x] P0: histórico com paginação e cache local
+- [x] P0: editar e apagar (editar: só as minhas; apagar: as minhas, ou qualquer uma se eu for o dono)
+- [ ] P1: markdown, upload de arquivos e imagens, menções, reações, reply, "digitando..."
+- [ ] P2: preview de links, mensagens fixadas, busca, emojis personalizados
+
+### DMs e amigos
+- [ ] P1: DM 1:1 entre membros de um mesmo servidor (passa pelo host em comum)
+- [ ] P2: DM direta P2P entre amigos, sistema de amigos e bloqueio
+
+### Voz e vídeo
+- [ ] P1: voz em canal (Opus, P2P mesh, fallback via host)
+- [ ] P1: mutar, ensurdecer, volume por usuário, push-to-talk
+- [ ] P2: supressão de ruído, vídeo, compartilhamento de tela
+
+### Cargos e permissões
+- [ ] P0: dono do servidor e permissões básicas
+- [ ] P1: cargos com permissões, cor e hierarquia
+
+### Notificações
+- [ ] P0: contador de não lidas
+- [ ] P1: notificação nativa do sistema, silenciar canal ou servidor
+
+### Moderação
+- [x] P1: kick e ban (com motivo) e **silenciar** (1h / 6h / 12h), pelo menu ⋯ do membro
+- [ ] P2: log de auditoria, automod, slow mode
+
+### Integrações
+- [ ] P2: webhooks, bots, comandos de barra (/)
+
+### Plataformas
+- [ ] P0: desktop Linux
+- [ ] P1: desktop Windows
+- [ ] P2: mobile
+
+---
+
+## 4.5 Roteiro (marcos)
+
+| Marco | Entrega | Status |
+|---|---|---|
+| M0 | Interface com dados de exemplo (início, servidor, call, perfil, temas) | ✅ |
+| M1 | `npc-common`: identidade Ed25519 a partir de usuário + senha, tela de login, protocolo | ✅ |
+| M2 | `npc-host`: servidor QUIC + SQLite (tabelas P0), rodando sozinho no terminal | ✅ |
+| M3 | Cliente conecta no host: convite `npc://`, login por chave, enviar e receber texto em tempo real, histórico, membros e presença, não lidas, reconexão automática, sair do servidor | ✅ (falta teste manual entre 2 PCs) |
+| M4 | "Criar servidor" no app inicia o host embutido; convites pelo app; cache local; editar e apagar pela interface | ✅ |
+| M5 | Membros e presença reais, kick e ban, UPnP para abrir porta | ✅ (UPnP falta testar no roteador real) |
+| M6 | Voz em canal: microfone real, Opus, mutar, ensurdecer, quem está falando. **Etapa 1: o áudio passa pelo host** (o "fallback" da D8) | ✅ (falta testar com som real entre 2 PCs) |
+| M6.5 | Voz **P2P direta** entre os participantes (`str0m`, hole punching) com criptografia ponta a ponta; o host vira só o plano B. Push-to-talk, volume por pessoa, escolher microfone | ⏳ próximo |
+| M7 | Build para Windows | ⬜ |
+
+---
+
+## 4.6 Questões em aberto
+
+### Q1 — Modelo de conta: chave derivada da senha × conta por servidor
+**Status:** adiado (decidir antes de distribuir o NPC para amigos; o mais tardar no M5).
+
+**Hoje (D10):** a chave privada é calculada a partir de usuário + senha (Argon2id). A chave pública correspondente fica visível para todos os membros dos servidores em que a pessoa entra.
+
+**O problema:** qualquer membro pode copiar a chave pública e testar senhas *offline*, sem limite de tentativas, até achar a que gera a mesma chave. A defesa atual é só a senha forte + o Argon2 lento (~0,27 s e 64 MiB por tentativa). Senhas fracas cairiam.
+
+**Por que não dá para "pôr um salt na chave pública":** a pública é calculada matematicamente a partir da privada. Se viesse de outro cálculo, a assinatura não bateria e ninguém conseguiria entrar.
+
+**Opções avaliadas:**
+
+| Opção | Resistência a adivinhação | Usabilidade | Observação |
+|---|---|---|---|
+| A. Chave derivada da senha (atual) | ⚠️ Depende da senha | ✅✅ | Uma conta vale para todos os servidores |
+| B. Conta por servidor (estilo Minecraft/TeamSpeak/Nextcloud) | ✅ Só o dono do host vê o hash; o host limita as tentativas | ✅✅ | O dono pode resetar a senha. Uma conta por servidor (o app lembra de todas). **Recomendada.** |
+| C. Chave sorteada + 12 palavras | ✅✅ Impossível de adivinhar | ⚠️ | Descartada: ninguém guarda 12 palavras |
+| D. Chave sorteada + arquivo `.npckey` | ✅✅ | ⚠️ | Precisa levar o arquivo para outro PC |
+| E. Chave diferente por servidor (derivada da principal) | ⚠️ Igual à A | ✅✅ | Só ganha privacidade: um servidor não sabe que você está em outro. Pode ser somada à A ou à B. |
+
+**Regra geral:** não dá para ter ao mesmo tempo (1) nada para guardar, (2) entrar de qualquer PC e (3) impossível de adivinhar a senha *offline*, sem um servidor que limite as tentativas. Na opção B, esse papel é do host de cada servidor.
+
+**Impacto de mudar para a B:** nova tabela `accounts` no host (usuário, hash Argon2id, chave do dispositivo), limite de tentativas por usuário e por IP, comando de reset de senha para o dono. QUIC, mensagens e banco continuam iguais.
+
+---
+
+## 5. Registro de alterações
+
+| Data | Alteração |
+|------|-----------|
+| 2026-11-30 | Projeto criado. Levantamento das funcionalidades do Discord com prioridades. |
+| 2026-11-30 | Voz definida como P2P (WebRTC mesh + TURN de fallback). |
+| 2026-11-30 | Navegador e Electron descartados (PC fraco, precisa rodar junto com jogos). Proposta: Rust + Slint + SQLite + WebSocket/TLS. |
+| 2026-11-30 | Anexos ficam no disco, não no banco (D9). |
+| 2026-11-30 | ✅ Confirmados Rust + Slint + SQLite. |
+| 2026-11-30 | ✅ Servidor roda na máquina do dono (sem infraestrutura central). Em consequência, propostas: QUIC no lugar do WebSocket, voz com relay pelo host no lugar do WebRTC P2P, identidade por chave Ed25519, convite com fingerprint. coturn descartado. |
+| 2026-11-30 | ✅ Voz volta a ser **P2P mesh** (o host fraco não pode estragar a ligação). O host só faz sinalização/STUN e serve de relay apenas para os pares que falharem no P2P. Proposta: `str0m` para o WebRTC nativo. |
+| 2026-11-30 | Esquema do banco definido (host + cache do cliente), com prioridades P0/P1/P2. |
+| 2026-11-30 | ✅ Esquema do banco aprovado: mensagem apagada remove o texto (fica só o registro), ban por chave pública, chave privada em arquivo separado (600). Layout de referência a caminho. |
+| 2026-11-30 | Interface criada em Slint a partir do layout de referência: início, servidor, call, perfil e diálogos, com temas Tokyo Night e Tokyo Night Day. Dados ainda fictícios. |
+| 2026-11-30 | App testado e abrindo no PC de desenvolvimento. Roteiro M0–M7 definido. |
+| 2026-11-30 | ✅ M1: identidade real (Ed25519, 12 palavras em português, backup `.npckey` com senha), perfil salvo em `profile.conf`. ✅ M2: `npc-host` com QUIC + SQLite, convites, bans, histórico, edição e exclusão, presença e limite de comandos. `server_info.owner_id` virou `owner_public_key`. |
+| 2026-11-30 | Projeto reorganizado: código em `crates/`, documentação em `docs/` (este arquivo saiu da raiz), `scripts/snapshots.sh`, `README.md`, dependências centralizadas no workspace, `main.rs` do cliente dividido em módulos. |
+| 2026-11-30 | 🔄 **Identidade por usuário + senha** no lugar das 12 palavras e do `.npckey` (decisão do projeto: ninguém guarda 12 palavras). Senha forte obrigatória, Argon2id de 64 MiB. Nova tela de login e "Sair desta conta". `bip39` e `chacha20poly1305` removidos. Cache de dev reduzido (`debug = "line-tables-only"`). Código formatado com `rustfmt` e sem avisos do `clippy`. |
+| 2026-12-01 | Q1 registrada (modelo de conta: chave derivada × conta por servidor), decisão adiada. Início do M3. |
+| 2026-12-01 | ✅ M3: o app conecta de verdade (`npc_client::net` com Tokio, reconexão 1→30 s), estado por servidor (`data.rs`), lista salva em `servers-<usuário>.json`, aviso de conexão, carregar mensagens antigas, "(editada)", sair do servidor. Dados fictícios só no modo `NPC_DEMO`. `NPC_DATA_DIR` para rodar dois NPCs. `scripts/host-teste.sh`. 20 testes. |
+| 2026-12-01 | Correção: campo de texto com convite longo vazava para fora da caixa (agora recorta e rola com o cursor). |
+| 2026-12-01 | ✅ M4: "Criar servidor" roda o host **dentro do app** (`hosts/<id>/`, porta 7777 ou a próxima livre; o dono entra sem convite; o servidor fica online enquanto o NPC estiver aberto e religa ao abrir). "Convidar pessoas" gera o convite pelo protocolo (`CreateInvite` → `InviteCreated`, qualquer membro pode convidar) com o endereço detectado (Tailscale → IPv6 → rede local) e explica para quem ele funciona. Editar/apagar ao passar o mouse na mensagem (dono apaga qualquer uma), com confirmação. "Apagar servidor" para o dono. Cache local em arquivo (decisão: sem SQLite no cliente). 23 testes. |
+| 2026-12-01 | 🏷️ Nome definido: **NPC — Node Private Chat** (cada PC é um nó; o servidor é privado da turma). Nomes pessoais retirados do projeto (autor, textos, modo demonstração e testes). |
+| 2026-12-01 | Correção: com o host desligado, o aviso não volta mais para "Conectando..." a cada tentativa (fica "Sem conexão, tentando de novo"). |
+| 2026-12-01 | ✅ M5: **expulsar** (volta só com convite novo), **banir** com motivo (não volta nem com convite), **desbanir** na lista "Banidos", **sair do servidor** avisa o host. Só o dono modera; o dono não pode ser expulso nem sair (apaga o servidor). Quem sai continua autor das mensagens antigas ("Ex-membro"); se voltar, reaproveita o mesmo usuário. Migração `0002` (`users.left_at`). **UPnP** (`igd-next`, síncrono): o host pede ao roteador para abrir a porta UDP (1 h, renova a cada 20 min, fecha ao desligar) e detecta CGNAT. O convite deixa escolher o endereço: Internet (UPnP) · Tailscale · IPv6 · Rede local. `npc-host run` também abre a porta (`--no-upnp` para não abrir). Teste do cliente que às vezes falhava (tempo-limite igual ao do app) corrigido. 25 testes. |
+| 2026-12-02 | Correção: diálogos com texto de várias linhas (ex.: convite) deixavam o botão para fora da caixa. |
+| 2026-12-02 | 🔄 Moderação num **menu ⋯ (gerenciar)** por membro, no lugar de dois botões soltos: **Silenciar** 1h/6h/12h (e "Tirar o silêncio"), **Expulsar**, **Banir**. **Silenciar** é diferente do mudo da call: a pessoa continua escrevendo e vê as próprias mensagens, mas elas saem **ocultas** (`messages.hidden`) e só os admins veem (marcadas "silenciado · só admins veem"); os outros nem ficam sabendo do silêncio. Por enquanto "admin" = dono (cargos ainda não existem). Migração `0003`. 26 testes. |
+| 2026-12-02 | Correção: servidor do app trocava de porta sem avisar quando a de sempre estava ocupada (ex.: NPC anterior ainda fechando), quebrando os convites dos amigos. Agora insiste na porta salva por ~4 s e, se mudar mesmo assim, avisa o dono. |
+| 2026-12-02 | ✅ M6 (etapa 1): **voz de verdade**. Microfone e alto-falante pelo `cpal` (ALSA/PipeWire no Linux), Opus a 32 kbps com correção de perda (`opus`, libopus compilada junto: vai facilitar o Windows), detecção de fala (em silêncio nada é enviado), buffer de jitter por pessoa (reordena, inventa pacote perdido, corta atraso acumulado), mixer e reamostragem. O áudio vai em **datagramas QUIC** na mesma conexão do chat; o host só repassa os bytes para quem está no mesmo canal (não decodifica, não repassa de quem está mutado nem para quem ensurdeceu). Lista de quem está em cada canal para todo mundo (contador na barra lateral, ícone na lista de membros); reconexão no meio da call entra de novo sozinha. **Ainda não é P2P**: começamos pelo caminho que sempre funciona (pelo host); o P2P direto com criptografia ponta a ponta fica para o M6.5. Sem cancelamento de eco: usar fone. Exemplo `audio_devices` lista os dispositivos sem gravar. 36 testes. |

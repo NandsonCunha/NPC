@@ -1,0 +1,114 @@
+import { ServerItem, ChannelItem, MessageItem, MemberItem, VoiceParticipant, BanItem } from "components.slint";
+
+// Estado compartilhado entre a interface e o Rust.
+export global AppState {
+    // Dados (preenchidos pelo Rust)
+    in property <[ServerItem]> servers;
+    in property <[ChannelItem]> text-channels;
+    in property <[ChannelItem]> voice-channels;
+    in property <[MessageItem]> messages;
+    in property <[MemberItem]> members;
+    in property <[VoiceParticipant]> participants;
+
+    // Navegação
+    in-out property <string> page: "home";          // home | server | profile
+    in-out property <string> previous-page: "home";
+    in-out property <int> current-server: -1;
+    in-out property <int> current-channel: -1;
+    in-out property <string> channel-name;
+    in property <bool> has-more: false;              // tem mensagens mais antigas para carregar
+    in property <string> server-status: "online";    // do servidor aberto
+    in property <string> server-status-detail;
+    in property <bool> demo: false;                  // modo demonstração (dados de exemplo)
+    in-out property <bool> join-busy: false;
+    in-out property <string> join-error;
+    in-out property <string> dialog: "";            // "" | create | join | logout | invite | delete-message | delete-server
+    in property <bool> server-hosted: false;         // o servidor aberto roda neste app
+    in property <bool> server-owner: false;          // sou o dono do servidor aberto
+
+    // Convites
+    in-out property <string> invite-text;            // convite gerado (npc://...)
+    in property <string> invite-hint;                // para quem o endereço funciona
+    in-out property <bool> invite-busy: false;
+    in-out property <int> invite-expiry: 1;          // 0 = 1 dia, 1 = 7 dias, 2 = nunca
+    in property <[string]> invite-routes;            // ex.: ["Internet", "Tailscale", "Rede local"]
+    in-out property <int> invite-route: 0;
+    in property <string> invite-upnp;                // situação da porta no roteador
+
+    // Moderação (dono)
+    in-out property <int> pending-member: -1;
+    in-out property <string> pending-member-name;
+    in property <[BanItem]> bans;
+    in property <bool> bans-loading: false;
+
+    // Editar / apagar mensagens
+    in-out property <int> editing-id: -1;            // mensagem sendo editada no campo de texto
+    in-out property <int> pending-delete: -1;        // mensagem esperando confirmação para apagar
+    in-out property <string> toast: "";
+
+    // Voz
+    in-out property <int> voice-server: -1;
+    in-out property <int> voice-channel: -1;
+    in-out property <string> voice-channel-name;
+    in-out property <bool> muted: false;
+    in-out property <bool> deafened: false;
+    in-out property <bool> sharing: false;
+
+    // Eu (perfil)
+    in-out property <string> my-name;
+    in-out property <string> my-initials;
+    in-out property <color> my-color;
+    in-out property <string> my-bio;
+    in-out property <string> my-status: "online";
+    in property <string> my-fingerprint;
+    in property <string> my-username;
+
+    // Login
+    in-out property <bool> logged-in: false;
+    in-out property <bool> login-busy: false;
+    in-out property <string> login-error;
+    in-out property <bool> push-to-talk: false;
+    in-out property <bool> noise-suppression: true;
+
+    callback open-server(int);
+    callback go-home();
+    callback open-channel(int);
+    callback send-message(string);
+    callback join-voice(int);
+    callback leave-voice();
+    callback toggle-mute();
+    callback toggle-deafen();
+    callback toggle-share();
+    callback save-profile(string, string, string);   // nome, bio, status
+    callback create-server(string, string);          // nome, descrição
+    callback join-invite(string);
+    callback create-invite();                        // usa invite-expiry
+    callback leave-server();
+    callback delete-server();                        // apaga o servidor hospedado neste app
+    callback edit-message(int, string);              // id, texto novo
+    callback delete-message(int);
+    callback invite-route-changed();
+    callback mute-member(int, int);                  // id, minutos (0 = tirar o silêncio)
+    callback kick-member(int);
+    callback ban-member(int, string);                // id, motivo
+    callback open-bans();
+    callback unban(string);                          // chave pública (hex)
+    callback load-older();
+    callback net-poll();                             // o Rust avisa que chegaram eventos da rede
+    callback login(string, string, string);          // usuário, senha, confirmação
+    callback logged-in-done();                       // chamado pelo Rust ao terminar o login
+    callback logout();
+    pure callback login-problems(string, string) -> string;   // usuário, senha → o que falta
+    callback quit();
+
+    public function open-profile() {
+        if page != "profile" { previous-page = page; }
+        page = "profile";
+    }
+    public function close-profile() { page = previous-page; }
+    public function open-invite() {
+        invite-text = "";
+        dialog = "invite";
+        create-invite();
+    }
+}

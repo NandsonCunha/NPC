@@ -1,0 +1,243 @@
+import { Theme, Status } from "theme.slint";
+import { AppState } from "state.slint";
+import { Avatar, Icon, Button, Field, Segmented, Switch, SectionTitle } from "components.slint";
+
+component Card inherits Rectangle {
+    in property <string> title;
+    in property <string> subtitle;
+    border-radius: 12px;
+    background: Theme.panel;
+    VerticalLayout {
+        padding: 20px;
+        spacing: 12px;
+        Text { text: title; font-size: 16px; font-weight: 700; color: Theme.text; }
+        if subtitle != "": Text { text: subtitle; color: Theme.text-muted; wrap: word-wrap; font-size: 13px; }
+        @children
+    }
+}
+
+component Row inherits HorizontalLayout {
+    in property <string> label;
+    in property <string> hint;
+    spacing: 12px;
+    VerticalLayout {
+        alignment: center;
+        horizontal-stretch: 1;
+        Text { text: label; color: Theme.text; font-weight: 600; }
+        if hint != "": Text { text: hint; color: Theme.text-faint; font-size: Theme.font-small; wrap: word-wrap; }
+    }
+    @children
+}
+
+export component ProfilePage inherits Rectangle {
+    background: Theme.surface;
+    property <[string]> status-keys: ["online", "idle", "dnd", "offline"];
+    property <[color]> swatches: [#7aa2f7, #bb9af7, #73daca, #9ece6a, #e0af68, #ff9e64, #f7768e, #2ac3de];
+
+    function status-index(s: string) -> int {
+        if s == "idle" { return 1; }
+        if s == "dnd" { return 2; }
+        if s == "offline" { return 3; }
+        return 0;
+    }
+
+    Flickable {
+        content-height: page.preferred-height;
+        page := VerticalLayout {
+            width: parent.width;
+            alignment: start;
+            padding: 28px;
+            spacing: 16px;
+
+            HorizontalLayout {
+                Rectangle { horizontal-stretch: 1; }
+                VerticalLayout {
+                    max-width: 720px;
+                    horizontal-stretch: 1000;
+                    spacing: 16px;
+
+                    // Voltar
+                    HorizontalLayout {
+                        alignment: start;
+                        Button {
+                            text: "Voltar";
+                            icon: @image-url("icons/arrow-left.svg");
+                            has-icon: true;
+                            clicked => { AppState.close-profile(); }
+                        }
+                    }
+
+                    // Cartão de perfil com banner
+                    Rectangle {
+                        height: 210px;
+                        border-radius: 12px;
+                        background: Theme.panel;
+                        clip: true;
+                        Rectangle {
+                            y: 0;
+                            height: 96px;
+                            background: @linear-gradient(120deg, AppState.my-color 0%, AppState.my-color.darker(0.5) 100%);
+                        }
+                        Rectangle {
+                            x: 24px;
+                            y: 52px;
+                            width: 100px;
+                            height: 100px;
+                            border-radius: 50px;
+                            background: Theme.panel;
+                            Avatar {
+                                initials: AppState.my-initials;
+                                tint: AppState.my-color;
+                                size: 88px;
+                                status: AppState.my-status;
+                            }
+                        }
+                        VerticalLayout {
+                            x: 140px;
+                            y: 104px;
+                            width: parent.width - 160px;
+                            height: 96px;
+                            alignment: start;
+                            spacing: 2px;
+                            Text { text: AppState.my-name; font-size: Theme.font-title; font-weight: 700; color: Theme.text; overflow: elide; }
+                            Text { text: Status.label(AppState.my-status); color: Status.color(AppState.my-status); font-weight: 600; }
+                            Text {
+                                text: AppState.my-bio != "" ? AppState.my-bio : "Sem bio";
+                                color: Theme.text-muted;
+                                overflow: elide;
+                            }
+                        }
+                    }
+
+                    // Perfil
+                    Card {
+                        title: "Perfil";
+                        subtitle: "É assim que os outros te veem nos servidores em que você entra.";
+                        SectionTitle { text: "NOME DE EXIBIÇÃO"; }
+                        name-field := Field { text: AppState.my-name; placeholder: "Seu nome"; }
+                        SectionTitle { text: "BIO"; }
+                        bio-field := Field { text: AppState.my-bio; placeholder: "Fale um pouco sobre você"; }
+                        SectionTitle { text: "STATUS"; }
+                        status-seg := Segmented {
+                            options: ["Online", "Ausente", "Não perturbe", "Invisível"];
+                            current: status-index(AppState.my-status);
+                        }
+                        SectionTitle { text: "COR DO AVATAR"; }
+                        HorizontalLayout {
+                            spacing: 10px;
+                            alignment: start;
+                            for c in swatches: Rectangle {
+                                width: 30px;
+                                height: 30px;
+                                border-radius: 15px;
+                                background: c;
+                                border-width: c == AppState.my-color ? 3px : 0px;
+                                border-color: Theme.text;
+                                TouchArea { mouse-cursor: pointer; clicked => { AppState.my-color = c; } }
+                            }
+                        }
+                        HorizontalLayout {
+                            alignment: end;
+                            Button {
+                                text: "Salvar perfil";
+                                primary: true;
+                                clicked => {
+                                    AppState.save-profile(name-field.text, bio-field.text, status-keys[status-seg.current]);
+                                }
+                            }
+                        }
+                    }
+
+                    // Identidade
+                    Card {
+                        title: "Conta";
+                        subtitle: "Sua conta é calculada a partir do usuário e da senha. Não existe cadastro nem servidor central: em outro computador, é só entrar com os mesmos dados.";
+                        Row {
+                            label: "Usuário";
+                            Text { text: "@" + AppState.my-username; color: Theme.teal; font-weight: 700; vertical-alignment: center; }
+                        }
+                        SectionTitle { text: "SUA CHAVE PÚBLICA (FINGERPRINT)"; }
+                        HorizontalLayout {
+                            spacing: 10px;
+                            fp := Field {
+                                text: AppState.my-fingerprint;
+                                read-only: true;
+                                font-family: "monospace";
+                            }
+                            Button {
+                                text: "Copiar";
+                                icon: @image-url("icons/copy.svg");
+                                has-icon: true;
+                                clicked => {
+                                    fp.copy-all();
+                                    AppState.toast = "Fingerprint copiado";
+                                }
+                            }
+                        }
+                        Rectangle {
+                            border-radius: Theme.radius;
+                            background: Theme.warning.with-alpha(0.14);
+                            HorizontalLayout {
+                                padding: 12px;
+                                spacing: 10px;
+                                Icon { source: @image-url("icons/key.svg"); tint: Theme.warning; }
+                                Text {
+                                    text: "Não dá para recuperar nem trocar a senha: uma senha diferente vira outra conta. Guarde-a num gerenciador de senhas.";
+                                    color: Theme.warning;
+                                    wrap: word-wrap;
+                                    horizontal-stretch: 1;
+                                }
+                            }
+                        }
+                        HorizontalLayout {
+                            alignment: end;
+                            Button {
+                                text: "Sair desta conta";
+                                icon: @image-url("icons/log-out.svg");
+                                has-icon: true;
+                                danger: true;
+                                clicked => { AppState.dialog = "logout"; }
+                            }
+                        }
+                    }
+
+                    // Aparência
+                    Card {
+                        title: "Aparência";
+                        SectionTitle { text: "TEMA"; }
+                        Segmented {
+                            options: ["Sistema", "Escuro (Tokyo Night)", "Claro (Tokyo Night Day)"];
+                            current: Theme.mode;
+                            changed(i) => { Theme.mode = i; }
+                        }
+                    }
+
+                    // Voz
+                    Card {
+                        title: "Voz";
+                        Row {
+                            label: "Push-to-talk";
+                            hint: "O microfone só transmite enquanto você segura a tecla.";
+                            Switch {
+                                y: (parent.height - self.height) / 2;
+                                checked: AppState.push-to-talk;
+                                toggled(v) => { AppState.push-to-talk = v; }
+                            }
+                        }
+                        Row {
+                            label: "Supressão de ruído";
+                            hint: "Reduz teclado e ventilador. Usa um pouco de CPU.";
+                            Switch {
+                                y: (parent.height - self.height) / 2;
+                                checked: AppState.noise-suppression;
+                                toggled(v) => { AppState.noise-suppression = v; }
+                            }
+                        }
+                    }
+                    Rectangle { height: 12px; }
+                }
+                Rectangle { horizontal-stretch: 1; }
+            }
+        }
+    }
+}

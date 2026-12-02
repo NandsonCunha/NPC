@@ -1,0 +1,286 @@
+import { Theme, Status } from "theme.slint";
+import { AppState } from "state.slint";
+import { Avatar, Icon, IconButton, NavItem, SectionTitle } from "components.slint";
+
+// Painel de chamada (layout 2): tiles dos participantes + "opções de call"
+component VoicePanel inherits VerticalLayout {
+    padding: 20px;
+    spacing: 16px;
+
+    HorizontalLayout {
+        spacing: 8px;
+        Icon { y: (parent.height - self.height) / 2; source: @image-url("icons/volume.svg"); tint: Theme.success; }
+        VerticalLayout {
+            Text { text: AppState.voice-channel-name; font-size: 16px; font-weight: 700; color: Theme.text; }
+            Text { text: "Voz conectada · pelo servidor"; font-size: Theme.font-small; color: Theme.success; }
+        }
+    }
+
+    // Grade 2 colunas de tiles
+    grid := Flickable {
+        vertical-stretch: 1;
+        property <length> gap: 14px;
+        property <length> tile-w: (self.width - gap) / 2;
+        property <length> tile-h: tile-w * 1.05;
+        content-height: ceil(AppState.participants.length / 2) * (tile-h + gap);
+
+        for p[i] in AppState.participants: Rectangle {
+            x: mod(i, 2) * (grid.tile-w + grid.gap);
+            y: floor(i / 2) * (grid.tile-h + grid.gap);
+            width: grid.tile-w;
+            height: grid.tile-h;
+            border-radius: 12px;
+            background: Theme.elevated;
+            border-width: p.speaking && !p.muted ? 3px : 0px;
+            border-color: Theme.success;
+            animate border-width { duration: 100ms; }
+
+            Avatar {
+                initials: p.initials;
+                tint: p.color;
+                size: min(parent.width, parent.height) * 0.42;
+                y: (parent.height - self.height) / 2 - 10px;
+            }
+            HorizontalLayout {
+                y: parent.height - 34px;
+                height: 26px;
+                padding-left: 10px;
+                padding-right: 10px;
+                spacing: 6px;
+                Text {
+                    text: p.me ? p.name + " (você)" : p.name;
+                    font-size: 13px;
+                    font-weight: 600;
+                    color: Theme.text;
+                    overflow: elide;
+                    vertical-alignment: center;
+                    horizontal-stretch: 1;
+                }
+                if p.muted: Icon {
+                    y: (parent.height - self.height) / 2;
+                    source: @image-url("icons/mic-off.svg");
+                    width: 16px;
+                    height: 16px;
+                    tint: Theme.danger;
+                }
+            }
+        }
+    }
+
+    // Opções de call
+    Rectangle {
+        height: 64px;
+        border-radius: 14px;
+        background: Theme.sidebar;
+        HorizontalLayout {
+            alignment: center;
+            spacing: 12px;
+            padding: 10px;
+            IconButton {
+                icon: AppState.muted ? @image-url("icons/mic-off.svg") : @image-url("icons/mic.svg");
+                toggled: AppState.muted;
+                tooltip: AppState.muted ? "Ativar microfone" : "Mutar";
+                clicked => { AppState.toggle-mute(); }
+            }
+            IconButton {
+                icon: AppState.deafened ? @image-url("icons/headphones-off.svg") : @image-url("icons/headphones.svg");
+                toggled: AppState.deafened;
+                tooltip: AppState.deafened ? "Ativar áudio" : "Ensurdecer";
+                clicked => { AppState.toggle-deafen(); }
+            }
+            IconButton {
+                icon: @image-url("icons/monitor.svg");
+                tooltip: AppState.sharing ? "Parar de compartilhar" : "Compartilhar tela";
+                clicked => { AppState.toggle-share(); }
+            }
+            IconButton {
+                icon: @image-url("icons/phone-off.svg");
+                danger: true;
+                tooltip: "Sair da chamada";
+                clicked => { AppState.leave-voice(); }
+            }
+        }
+    }
+}
+
+// Membros + Opções (layout 3)
+component MembersPanel inherits VerticalLayout {
+    padding: 20px;
+    spacing: 6px;
+
+    SectionTitle { text: "MEMBROS — " + AppState.members.length; }
+    Rectangle { height: 4px; }
+    Flickable {
+        vertical-stretch: 1;
+        content-height: mlist.preferred-height;
+        mlist := VerticalLayout {
+            width: parent.width;
+            alignment: start;
+            spacing: 2px;
+            for m in AppState.members: Rectangle {
+                height: 44px;
+                border-radius: 6px;
+                background: ta.has-hover ? Theme.hover : transparent;
+                opacity: m.status == "offline" ? 0.45 : 1;
+                menu := PopupWindow {
+                    x: parent.width - 200px;
+                    y: parent.height - 4px;
+                    width: 196px;
+                    close-policy: close-on-click-outside;
+                    Rectangle {
+                        border-radius: 10px;
+                        background: Theme.panel;
+                        border-width: 1px;
+                        border-color: Theme.border;
+                        drop-shadow-blur: 16px;
+                        drop-shadow-color: #00000050;
+                        VerticalLayout {
+                            padding: 6px;
+                            spacing: 2px;
+                            Text {
+                                text: m.muted ? "Silenciado · mudar para" : "Silenciar por";
+                                color: Theme.text-faint;
+                                font-size: Theme.font-small;
+                                height: 22px;
+                                vertical-alignment: center;
+                                x: 8px;
+                            }
+                            HorizontalLayout {
+                                padding-left: 4px;
+                                padding-right: 4px;
+                                padding-bottom: 4px;
+                                spacing: 4px;
+                                for d[i] in [{ label: "1h", min: 60 }, { label: "6h", min: 360 }, { label: "12h", min: 720 }]: Rectangle {
+                                    height: 28px;
+                                    border-radius: 6px;
+                                    background: chip-ta.has-hover ? Theme.accent.with-alpha(0.3) : Theme.elevated;
+                                    chip-ta := TouchArea {
+                                        mouse-cursor: pointer;
+                                        clicked => { AppState.mute-member(m.id, d.min); menu.close(); }
+                                    }
+                                    Text { text: d.label; color: Theme.text; font-weight: 600; font-size: 13px; }
+                                }
+                            }
+                            if m.muted: NavItem {
+                                label: "Tirar o silêncio";
+                                icon: @image-url("icons/volume.svg");
+                                has-icon: true;
+                                clicked => { AppState.mute-member(m.id, 0); menu.close(); }
+                            }
+                            Rectangle { height: 1px; background: Theme.border; }
+                            NavItem {
+                                label: "Expulsar";
+                                icon: @image-url("icons/user-x.svg");
+                                has-icon: true;
+                                danger: true;
+                                clicked => {
+                                    menu.close();
+                                    AppState.pending-member = m.id;
+                                    AppState.pending-member-name = m.name;
+                                    AppState.dialog = "kick-member";
+                                }
+                            }
+                            NavItem {
+                                label: "Banir";
+                                icon: @image-url("icons/ban.svg");
+                                has-icon: true;
+                                danger: true;
+                                clicked => {
+                                    menu.close();
+                                    AppState.pending-member = m.id;
+                                    AppState.pending-member-name = m.name;
+                                    AppState.dialog = "ban-member";
+                                }
+                            }
+                        }
+                    }
+                }
+                ta := TouchArea {
+                    HorizontalLayout {
+                        padding-left: 8px;
+                        padding-right: 8px;
+                        spacing: 10px;
+                        Avatar {
+                            y: (parent.height - self.height) / 2;
+                            initials: m.initials;
+                            tint: m.color;
+                            size: 32px;
+                            status: m.status;
+                        }
+                        VerticalLayout {
+                            alignment: center;
+                            horizontal-stretch: 1;
+                            Text { text: m.name; color: Theme.text; font-weight: 600; overflow: elide; }
+                            if m.role != "": Text { text: m.role; font-size: Theme.font-small; color: Theme.teal; }
+                            if m.muted: Text { text: "Silenciado"; font-size: Theme.font-small; color: Theme.warning; }
+                        }
+                        if m.in-voice: Icon {
+                            y: (parent.height - self.height) / 2;
+                            source: @image-url("icons/volume.svg");
+                            width: 16px;
+                            height: 16px;
+                            tint: Theme.success;
+                        }
+                        // Dono: menu de gerenciar (⋯)
+                        if m.can-moderate: IconButton {
+                            y: (parent.height - self.height) / 2;
+                            size: 28px;
+                            icon: @image-url("icons/more.svg");
+                            tooltip: "Gerenciar";
+                            opacity: ta.has-hover ? 1 : 0;
+                            clicked => { menu.show(); }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    Rectangle { height: 12px; }
+    SectionTitle { text: "OPÇÕES"; }
+    Rectangle { height: 4px; }
+    NavItem {
+        label: "Convidar pessoas";
+        icon: @image-url("icons/user-plus.svg");
+        has-icon: true;
+        clicked => { AppState.open-invite(); }
+    }
+    NavItem {
+        label: "Silenciar servidor";
+        icon: @image-url("icons/bell-off.svg");
+        has-icon: true;
+        clicked => { AppState.toast = "Notificações deste servidor silenciadas"; }
+    }
+    NavItem {
+        label: "Configurações do servidor";
+        icon: @image-url("icons/settings.svg");
+        has-icon: true;
+        clicked => { AppState.toast = "Configurações do servidor: em breve"; }
+    }
+    if AppState.server-owner: NavItem {
+        label: "Banidos";
+        icon: @image-url("icons/ban.svg");
+        has-icon: true;
+        clicked => { AppState.open-bans(); }
+    }
+    if !AppState.server-hosted: NavItem {
+        label: "Sair do servidor";
+        icon: @image-url("icons/log-out.svg");
+        has-icon: true;
+        danger: true;
+        clicked => { AppState.leave-server(); }
+    }
+    if AppState.server-hosted: NavItem {
+        label: "Apagar servidor";
+        icon: @image-url("icons/trash.svg");
+        has-icon: true;
+        danger: true;
+        clicked => { AppState.dialog = "delete-server"; }
+    }
+}
+
+export component RightPanel inherits Rectangle {
+    background: Theme.panel;
+    if AppState.voice-channel >= 0 && AppState.voice-server == AppState.current-server: VoicePanel { }
+    if !(AppState.voice-channel >= 0 && AppState.voice-server == AppState.current-server): MembersPanel { }
+}

@@ -1,0 +1,13 @@
+# Build
+/target/
+
+# Saídas temporárias das ferramentas de dev
+*.ppm
+
+# Dados locais (nunca devem ir para o repositório)
+*.npckey
+identity.key
+host.key
+*.db
+*.db-shm
+*.db-wal

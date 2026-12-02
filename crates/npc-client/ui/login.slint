@@ -1,0 +1,131 @@
+import { Theme } from "theme.slint";
+import { AppState } from "state.slint";
+import { Avatar, Button, Field, Icon, SectionTitle } from "components.slint";
+
+// Tela de entrada: usuário + senha. Não existe cadastro: o mesmo par sempre gera a mesma conta.
+export component LoginPage inherits Rectangle {
+    background: Theme.sidebar;
+
+    property <string> problems: AppState.login-problems(user.text, pass.text);
+    property <bool> mismatch: confirm.text != "" && confirm.text != pass.text;
+    property <bool> can-submit: !AppState.login-busy && user.text != "" && problems == "" && confirm.text == pass.text;
+
+    function submit() {
+        if can-submit {
+            AppState.login(user.text, pass.text, confirm.text);
+        }
+    }
+
+    TouchArea { }
+
+    VerticalLayout {
+        alignment: center;
+        HorizontalLayout {
+            alignment: center;
+            Rectangle {
+                width: min(440px, root.width - 40px);
+                border-radius: 16px;
+                background: Theme.panel;
+                drop-shadow-blur: 30px;
+                drop-shadow-color: #00000040;
+
+                VerticalLayout {
+                    padding: 32px;
+                    spacing: 12px;
+
+                    HorizontalLayout {
+                        alignment: center;
+                        Image {
+                            height: 72px;
+                            width: self.height * 436 / 163;
+                            source: @image-url("brand/logo-full.png");
+                            colorize: Theme.accent;
+                            image-rendering: smooth;
+                        }
+                    }
+                    Text {
+                        text: "Entrar no NPC";
+                        horizontal-alignment: center;
+                        font-size: Theme.font-title;
+                        font-weight: 700;
+                        color: Theme.text;
+                    }
+                    Text {
+                        text: "Não existe cadastro: escolha um usuário e uma senha. Com eles você entra na mesma conta em qualquer computador.";
+                        horizontal-alignment: center;
+                        wrap: word-wrap;
+                        color: Theme.text-muted;
+                        font-size: 13px;
+                    }
+                    Rectangle { height: 4px; }
+
+                    SectionTitle { text: "USUÁRIO"; }
+                    user := Field {
+                        placeholder: "ex.: marina";
+                        accepted => { pass.focus-input(); }
+                    }
+
+                    SectionTitle { text: "SENHA"; }
+                    pass := Field {
+                        placeholder: "mínimo 10 caracteres, com letra, número e símbolo";
+                        password: true;
+                        accepted => { confirm.focus-input(); }
+                    }
+                    if pass.text != "" && problems != "": Text {
+                        text: "Falta: " + problems;
+                        color: Theme.warning;
+                        font-size: Theme.font-small;
+                        wrap: word-wrap;
+                    }
+                    if pass.text != "" && problems == "": Text {
+                        text: "✓ Senha forte";
+                        color: Theme.success;
+                        font-size: Theme.font-small;
+                    }
+
+                    SectionTitle { text: "CONFIRME A SENHA"; }
+                    confirm := Field {
+                        placeholder: "digite a senha de novo";
+                        password: true;
+                        accepted => { submit(); }
+                    }
+                    if mismatch: Text {
+                        text: "As senhas não conferem";
+                        color: Theme.danger;
+                        font-size: Theme.font-small;
+                    }
+
+                    Rectangle {
+                        border-radius: Theme.radius;
+                        background: Theme.warning.with-alpha(0.12);
+                        HorizontalLayout {
+                            padding: 10px;
+                            spacing: 8px;
+                            Icon { source: @image-url("icons/key.svg"); width: 16px; height: 16px; tint: Theme.warning; }
+                            Text {
+                                text: "Não dá para recuperar a senha. Se esquecer ou digitar outra, vira uma conta nova.";
+                                color: Theme.warning;
+                                font-size: Theme.font-small;
+                                wrap: word-wrap;
+                                horizontal-stretch: 1;
+                            }
+                        }
+                    }
+
+                    if AppState.login-error != "": Text {
+                        text: AppState.login-error;
+                        color: Theme.danger;
+                        wrap: word-wrap;
+                    }
+
+                    Button {
+                        text: AppState.login-busy ? "Calculando a sua chave..." : "Entrar";
+                        primary: true;
+                        enabled: can-submit;
+                        clicked => { submit(); }
+                    }
+                }
+            }
+        }
+    }
+}

@@ -1,0 +1,26 @@
+[package]
+name = "npc-host"
+description = "NPC: servidor (host) que roda na máquina do dono"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+authors.workspace = true
+publish.workspace = true
+
+[dependencies]
+npc-common = { workspace = true }
+anyhow = { workspace = true }
+tokio = { workspace = true }
+quinn = { workspace = true }
+sqlx = { workspace = true }
+clap = { workspace = true }
+tracing = { workspace = true }
+tracing-subscriber = { workspace = true }
+getrandom = { workspace = true }
+hex = { workspace = true }
+if-addrs = { workspace = true }
+igd-next = { workspace = true }
+bytes = { workspace = true }
+
+[dev-dependencies]
+tempfile = { workspace = true }

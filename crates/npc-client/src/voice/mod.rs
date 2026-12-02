@@ -1,0 +1,329 @@
+//! Voz: microfone → Opus → rede, e rede → Opus → mixer → alto-falante.
+//!
+//! ```text
+//! microfone (cpal) ─ mono ─ 48 kHz ─ quadros de 20 ms ─ detecção de fala ─ Opus ─▶ datagrama
+//! datagrama ─▶ buffer de jitter (por pessoa) ─ Opus ─ mixer ─ taxa do dispositivo ─▶ alto-falante
+//! ```
+//!
+//! Tudo roda nas threads de áudio do cpal; a interface só lê os níveis (quem está falando).
+//! Sem cancelamento de eco: o recomendado é usar fone de ouvido.
+
+pub mod dsp;
+pub mod jitter;
+
+use std::collections::{HashMap, VecDeque};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use std::sync::{Arc, Mutex};
+
+use anyhow::{Context, Result, anyhow};
+use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
+use cpal::{SampleFormat, Stream};
+use npc_common::protocol::voice_packet;
+use tokio::sync::mpsc::UnboundedSender;
+
+use dsp::{FRAME, RATE, Resampler, Vad, rms};
+use jitter::PeerStream;
+
+/// ~32 kbps: voz clara gastando pouco (≈ 4 KB/s por pessoa falando).
+const BITRATE: i32 = 32_000;
+
+/// Estado dividido entre as threads de áudio e a interface.
+struct Shared {
+    peers: Mutex<HashMap<i64, PeerStream>>,
+    muted: AtomicBool,
+    deafened: AtomicBool,
+    /// Meu nível (f32 em bits) e se estou transmitindo.
+    my_level: AtomicU32,
+    speaking: AtomicBool,
+}
+
+impl Shared {
+    /// Um quadro de 20 ms com todo mundo misturado.
+    fn mix(&self, out: &mut [f32; FRAME]) {
+        out.fill(0.0);
+        let mut tmp = [0.0f32; FRAME];
+        let mut peers = self.peers.lock().unwrap();
+        for p in peers.values_mut() {
+            if p.pop(&mut tmp) {
+                out.iter_mut().zip(tmp.iter()).for_each(|(o, t)| *o += t);
+            }
+        }
+        // Evita estourar quando várias pessoas falam juntas
+        out.iter_mut().for_each(|s| *s = s.clamp(-1.0, 1.0));
+    }
+}
+
+/// Recebe pacotes de voz da rede (autor, sequência, Opus).
+pub type Incoming = Arc<dyn Fn(i64, u16, &[u8]) + Send + Sync>;
+
+pub struct VoiceEngine {
+    shared: Arc<Shared>,
+    _input: Option<Stream>,
+    _output: Stream,
+    /// Aviso para mostrar (ex.: sem microfone).
+    pub warning: Option<String>,
+}
+
+impl VoiceEngine {
+    /// Abre o microfone e o alto-falante padrão. Os pacotes saem por `send`.
+    pub fn start(send: UnboundedSender<Vec<u8>>) -> Result<Self> {
+        let shared = Arc::new(Shared {
+            peers: Mutex::new(HashMap::new()),
+            muted: AtomicBool::new(false),
+            deafened: AtomicBool::new(false),
+            my_level: AtomicU32::new(0),
+            speaking: AtomicBool::new(false),
+        });
+        let host = cpal::default_host();
+        let output = build_output(&host, shared.clone()).context("não consegui abrir o alto-falante")?;
+        let (input, warning) = match build_input(&host, shared.clone(), send) {
+            Ok(s) => (Some(s), None),
+            Err(e) => (None, Some(format!("Sem microfone ({e:#}). Você só vai ouvir."))),
+        };
+        Ok(Self { shared, _input: input, _output: output, warning })
+    }
+
+    /// Função para a rede entregar os pacotes que chegam.
+    pub fn incoming(&self) -> Incoming {
+        let shared = self.shared.clone();
+        Arc::new(move |author, seq, opus| {
+            if shared.deafened.load(Ordering::Relaxed) {
+                return;
+            }
+            let mut peers = shared.peers.lock().unwrap();
+            let p = match peers.entry(author) {
+                std::collections::hash_map::Entry::Occupied(e) => e.into_mut(),
+                std::collections::hash_map::Entry::Vacant(e) => match PeerStream::new() {
+                    Ok(p) => e.insert(p),
+                    Err(_) => return,
+                },
+            };
+            p.push(seq, opus);
+        })
+    }
+
+    pub fn set_muted(&self, muted: bool) {
+        self.shared.muted.store(muted, Ordering::Relaxed);
+    }
+
+    pub fn set_deafened(&self, deafened: bool) {
+        self.shared.deafened.store(deafened, Ordering::Relaxed);
+        if deafened {
+            self.shared.peers.lock().unwrap().clear();
+        }
+    }
+
+    /// Tira quem saiu da call.
+    pub fn retain_peers(&self, ids: &[i64]) {
+        self.shared.peers.lock().unwrap().retain(|id, _| ids.contains(id));
+    }
+
+    /// Estou falando agora?
+    pub fn me_speaking(&self) -> bool {
+        self.shared.speaking.load(Ordering::Relaxed)
+    }
+
+    /// Quem está falando agora (por id).
+    pub fn speaking_peers(&self) -> Vec<i64> {
+        self.shared.peers.lock().unwrap().iter().filter(|(_, p)| p.level > 0.01).map(|(id, _)| *id).collect()
+    }
+
+    pub fn my_level(&self) -> f32 {
+        f32::from_bits(self.shared.my_level.load(Ordering::Relaxed))
+    }
+}
+
+/// Pede buffers de 20 ms (o padrão do ALSA pode passar de 100 ms de atraso).
+fn low_latency(supported: &cpal::SupportedStreamConfig) -> cpal::StreamConfig {
+    let mut config = supported.config();
+    let frames = supported.sample_rate() / 50;
+    if let cpal::SupportedBufferSize::Range { min, max } = supported.buffer_size()
+        && (*min..=*max).contains(&frames)
+    {
+        config.buffer_size = cpal::BufferSize::Fixed(frames);
+    }
+    config
+}
+
+/// Converte qualquer formato de amostra que o dispositivo use para f32.
+fn to_f32<T: cpal::Sample>(s: T) -> f32
+where
+    f32: cpal::FromSample<T>,
+{
+    s.to_sample::<f32>()
+}
+
+fn build_input(host: &cpal::Host, shared: Arc<Shared>, send: UnboundedSender<Vec<u8>>) -> Result<Stream> {
+    let device = host.default_input_device().ok_or_else(|| anyhow!("nenhum microfone encontrado"))?;
+    let supported = device.default_input_config()?;
+    let format = supported.sample_format();
+    let config = low_latency(&supported);
+    let channels = config.channels as usize;
+
+    let mut encoder = opus::Encoder::new(RATE, opus::Channels::Mono, opus::Application::Voip)?;
+    encoder.set_bitrate(opus::Bitrate::Bits(BITRATE))?;
+    // Recupera pacotes perdidos com a ajuda do próximo
+    encoder.set_inband_fec(true)?;
+    encoder.set_packet_loss_perc(5)?;
+
+    let mut resampler = Resampler::new(config.sample_rate, RATE);
+    let mut mono = Vec::with_capacity(4096);
+    let mut pending: Vec<f32> = Vec::with_capacity(4096);
+    let mut vad = Vad::new();
+    let mut seq: u16 = 0;
+    let mut opus_buf = vec![0u8; voice_packet::MAX_OPUS];
+
+    let mut on_samples = move |data: &mut dyn Iterator<Item = f32>| {
+        // Mistura os canais em mono
+        mono.clear();
+        let mut acc = 0.0;
+        for (i, s) in data.enumerate() {
+            acc += s;
+            if (i + 1) % channels == 0 {
+                mono.push(acc / channels as f32);
+                acc = 0.0;
+            }
+        }
+        resampler.process(&mono, &mut pending);
+        while pending.len() >= FRAME {
+            let frame: Vec<f32> = pending.drain(..FRAME).collect();
+            let level = rms(&frame);
+            shared.my_level.store(level.to_bits(), Ordering::Relaxed);
+            let talking = vad.active(level) && !shared.muted.load(Ordering::Relaxed);
+            shared.speaking.store(talking && level > 0.01, Ordering::Relaxed);
+            if !talking {
+                continue; // silêncio ou mutado: não envia nada
+            }
+            if let Ok(n) = encoder.encode_float(&frame, &mut opus_buf) {
+                let _ = send.send(voice_packet::client(seq, &opus_buf[..n]));
+                seq = seq.wrapping_add(1);
+            }
+        }
+    };
+
+    let err = |e| eprintln!("Erro no microfone: {e}");
+    let stream = match format {
+        SampleFormat::F32 => device.build_input_stream::<f32, _, _>(
+            config,
+            move |d: &[f32], _| on_samples(&mut d.iter().copied()),
+            err,
+            None,
+        )?,
+        SampleFormat::I16 => device.build_input_stream::<i16, _, _>(
+            config,
+            move |d: &[i16], _| on_samples(&mut d.iter().map(|s| to_f32(*s))),
+            err,
+            None,
+        )?,
+        SampleFormat::U16 => device.build_input_stream::<u16, _, _>(
+            config,
+            move |d: &[u16], _| on_samples(&mut d.iter().map(|s| to_f32(*s))),
+            err,
+            None,
+        )?,
+        SampleFormat::I32 => device.build_input_stream::<i32, _, _>(
+            config,
+            move |d: &[i32], _| on_samples(&mut d.iter().map(|s| to_f32(*s))),
+            err,
+            None,
+        )?,
+        other => return Err(anyhow!("formato de áudio do microfone não suportado: {other:?}")),
+    };
+    stream.play()?;
+    Ok(stream)
+}
+
+fn build_output(host: &cpal::Host, shared: Arc<Shared>) -> Result<Stream> {
+    let device = host.default_output_device().ok_or_else(|| anyhow!("nenhum alto-falante encontrado"))?;
+    let supported = device.default_output_config()?;
+    let format = supported.sample_format();
+    let config = low_latency(&supported);
+    let channels = config.channels as usize;
+
+    let mut resampler = Resampler::new(RATE, config.sample_rate);
+    let mut queue: VecDeque<f32> = VecDeque::with_capacity(8192);
+    let mut frame = [0.0f32; FRAME];
+    let mut converted = Vec::with_capacity(2048);
+
+    // Gera o próximo pedaço de áudio (mono, na taxa do dispositivo) conforme o alto-falante pede
+    let mut next_sample = move || -> f32 {
+        if queue.is_empty() {
+            if shared.deafened.load(Ordering::Relaxed) {
+                frame.fill(0.0);
+            } else {
+                shared.mix(&mut frame);
+            }
+            converted.clear();
+            resampler.process(&frame, &mut converted);
+            queue.extend(converted.iter().copied());
+        }
+        queue.pop_front().unwrap_or(0.0)
+    };
+
+    let err = |e| eprintln!("Erro no alto-falante: {e}");
+    macro_rules! out_stream {
+        ($t:ty) => {
+            device.build_output_stream::<$t, _, _>(
+                config,
+                move |d: &mut [$t], _| {
+                    for chunk in d.chunks_mut(channels) {
+                        let v = next_sample();
+                        for s in chunk {
+                            *s = <$t as cpal::Sample>::from_sample(v);
+                        }
+                    }
+                },
+                err,
+                None,
+            )?
+        };
+    }
+    let stream = match format {
+        SampleFormat::F32 => out_stream!(f32),
+        SampleFormat::I16 => out_stream!(i16),
+        SampleFormat::U16 => out_stream!(u16),
+        SampleFormat::I32 => out_stream!(i32),
+        other => return Err(anyhow!("formato de áudio do alto-falante não suportado: {other:?}")),
+    };
+    stream.play()?;
+    Ok(stream)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// O caminho completo sem dispositivos: quadros → Opus → pacote → buffer → mixer.
+    #[test]
+    fn duas_pessoas_misturadas() {
+        let shared = Shared {
+            peers: Mutex::new(HashMap::new()),
+            muted: AtomicBool::new(false),
+            deafened: AtomicBool::new(false),
+            my_level: AtomicU32::new(0),
+            speaking: AtomicBool::new(false),
+        };
+        let mut enc = opus::Encoder::new(RATE, opus::Channels::Mono, opus::Application::Voip).unwrap();
+        let mut phase = 0.0f32;
+        for author in [1i64, 2] {
+            let mut p = PeerStream::new().unwrap();
+            for seq in 0..5u16 {
+                let mut f = [0.0f32; FRAME];
+                for s in &mut f {
+                    *s = phase.sin() * 0.2;
+                    phase += 0.06;
+                }
+                let pkt = voice_packet::client(seq, &enc.encode_vec_float(&f, 400).unwrap());
+                let (sq, opus) = voice_packet::parse_client(&pkt).unwrap();
+                p.push(sq, opus);
+            }
+            shared.peers.lock().unwrap().insert(author, p);
+        }
+        let mut out = [0.0f32; FRAME];
+        for _ in 0..4 {
+            shared.mix(&mut out);
+        }
+        assert!(rms(&out) > 0.05, "tem som misturado");
+        assert!(out.iter().all(|s| s.abs() <= 1.0));
+    }
+}

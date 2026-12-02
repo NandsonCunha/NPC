@@ -1,0 +1,1240 @@
+//! NPC — cliente desktop.
+//!
+//! Módulos:
+//! - `npc_client::net`  conexões com os hosts (Tokio, fora da thread da interface)
+//! - `npc_client::data` o que o app sabe de cada servidor
+//! - `ui_models`        estado → modelos da interface
+//! - `demo`             servidores fictícios para `NPC_DEMO` / `NPC_SNAPSHOT`
+//! - `profile`          perfil local salvo em disco
+//! - `snapshot`         renderiza a interface fora da tela (dev)
+//! - `util`             cores, horários, iniciais
+
+// No Windows, não abrir a janela preta do terminal junto com o app.
+#![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
+
+use std::cell::RefCell;
+use std::collections::HashMap;
+use std::rc::Rc;
+use std::sync::{Arc, Mutex};
+
+use npc_client::data::{
+    AppData, ConnStatus, ServerConn, delete_cache, delete_host_dir, load_servers, new_host_dir, save_servers,
+};
+use npc_client::net::{Emit, Net, NetEvent};
+use npc_client::voice::VoiceEngine;
+use npc_common::identity::{check_username, password_problems};
+use npc_common::protocol::{ChannelKind, ClientMsg, Message, ServerMsg};
+use npc_common::{Identity, Invite};
+use slint::{Color, ComponentHandle, Model, SharedString, Timer, TimerMode};
+
+slint::include_modules!();
+
+mod demo;
+mod profile;
+mod snapshot;
+mod ui_models;
+mod util;
+
+use profile::{Profile, color_hex, load_profile, save_profile};
+use ui_models::{Me, model, refresh, voice_participants};
+use util::{ME_COLOR, capitalize, color_for, initials, rgb};
+
+/// Tudo o que o app guarda enquanto roda (só na thread da interface).
+struct Ctx {
+    data: AppData,
+    demo: bool,
+    net: Option<Net>,
+    identity: Arc<Mutex<Option<Identity>>>,
+    /// Eventos que a rede mandou e a interface ainda não aplicou.
+    events: Arc<Mutex<Vec<(u64, NetEvent)>>>,
+    emit: Option<Emit>,
+    my_name: String,
+    my_color: Color,
+    my_status: String,
+    rng: u32,
+    /// Hosts rodando dentro deste app, por id local do servidor.
+    hosts: HashMap<u64, npc_host::Running>,
+    /// Último convite gerado: (id do servidor, código).
+    invite_code: Option<(u64, String)>,
+    /// Endereços possíveis para o convite aberto: (rótulo, ip).
+    invite_routes: Vec<(&'static str, String)>,
+    /// Microfone e alto-falante abertos (só enquanto estou numa call).
+    voice: Option<VoiceEngine>,
+}
+
+impl Ctx {
+    fn me(&self) -> Me<'_> {
+        Me { name: &self.my_name, color: self.my_color, status: &self.my_status }
+    }
+
+    fn username(&self) -> Option<String> {
+        self.identity.lock().unwrap().as_ref().map(|i| i.username().to_string())
+    }
+
+    fn save_list(&self) {
+        if self.demo {
+            return;
+        }
+        if let Some(u) = self.username()
+            && let Err(e) = save_servers(&u, &self.data)
+        {
+            eprintln!("Não consegui salvar a lista de servidores: {e:#}");
+        }
+    }
+
+    /// Liga (ou religa) a conexão de um servidor.
+    /// Sai da call: avisa o host, fecha microfone/alto-falante e limpa a tela da call.
+    fn stop_voice(&mut self, ui: &AppWindow) {
+        let app = ui.global::<AppState>();
+        let vs = app.get_voice_server();
+        if let Some(s) = (vs >= 0).then(|| self.data.servers.get_mut(vs as usize)).flatten() {
+            if !self.demo {
+                s.send(ClientMsg::LeaveVoice);
+            }
+            if let Some(l) = &s.voice_link {
+                *l.sink.lock().unwrap() = None;
+            }
+        }
+        self.voice = None;
+        app.set_voice_server(-1);
+        app.set_voice_channel(-1);
+        app.set_sharing(false);
+        app.set_participants(model(vec![]));
+    }
+
+    /// Manda para o host (e para o motor de áudio) o meu mudo/ensurdecido.
+    fn send_voice_flags(&mut self, ui: &AppWindow) {
+        let app = ui.global::<AppState>();
+        let (muted, deafened) = (app.get_muted(), app.get_deafened());
+        if let Some(v) = &self.voice {
+            v.set_muted(muted);
+            v.set_deafened(deafened);
+        }
+        let vs = app.get_voice_server();
+        if !self.demo
+            && let Some(s) = (vs >= 0).then(|| self.data.servers.get_mut(vs as usize)).flatten()
+        {
+            s.send(ClientMsg::VoiceFlags { muted, deafened });
+        }
+    }
+
+    fn connect(&mut self, idx: usize, first_join: bool) {
+        let (Some(net), Some(emit)) = (&self.net, &self.emit) else { return };
+        let Some(identity) = self.identity.lock().unwrap().clone() else { return };
+        let s = &mut self.data.servers[idx];
+        let (tx, link) =
+            net.connect_with_voice(s.id, s.invite.clone(), identity, self.my_name.clone(), first_join, emit.clone());
+        s.tx = Some(tx);
+        s.voice_link = Some(link);
+        s.status = ConnStatus::Connecting;
+    }
+
+    /// Carrega a lista salva desta conta, liga os hosts deste PC e conecta em todos.
+    fn connect_saved(&mut self) -> Vec<String> {
+        let mut warnings = vec![];
+        let Some(user) = self.username() else { return warnings };
+        let mut port_changed = false;
+        for saved in load_servers(&user) {
+            let Ok(mut invite) = Invite::parse(&saved.invite) else { continue };
+            if self.data.find_by_fingerprint(&invite.fingerprint).is_some() {
+                continue;
+            }
+            let id = self.data.new_id();
+            if let Some(dir) = &saved.host_dir {
+                match self.start_host(id, dir, invite.port) {
+                    Ok(port) if port != invite.port => {
+                        warnings.push(format!(
+                            "A porta {} estava ocupada (outro NPC aberto?). {} agora usa a {port}: gere convites novos.",
+                            invite.port, saved.name
+                        ));
+                        invite.port = port;
+                        port_changed = true;
+                    }
+                    Ok(_) => {}
+                    Err(e) => warnings.push(format!("Não consegui ligar o servidor {}: {e:#}", saved.name)),
+                }
+            }
+            let mut s = ServerConn::new(id, invite, saved.name);
+            s.hosted = saved.host_dir;
+            s.load_cache(&user);
+            self.data.servers.push(s);
+            let idx = self.data.servers.len() - 1;
+            self.connect(idx, false);
+        }
+        if port_changed {
+            self.save_list();
+        }
+        warnings
+    }
+
+    /// Liga o host embutido de um servidor. Devolve a porta em que ficou.
+    fn start_host(&mut self, id: u64, dir: &std::path::Path, port: u16) -> anyhow::Result<u16> {
+        let net = self.net.as_ref().ok_or_else(|| anyhow::anyhow!("rede indisponível"))?;
+        let running = net.block_on(start_hosting(dir, port))?;
+        let port = running.local_addr.port();
+        self.hosts.insert(id, running);
+        Ok(port)
+    }
+
+    fn stop_host(&mut self, id: u64) {
+        if let (Some(r), Some(net)) = (self.hosts.remove(&id), &self.net) {
+            net.block_on(r.shutdown());
+        }
+    }
+
+    /// Guarda o último estado de cada servidor para mostrar mesmo sem conexão.
+    fn save_caches(&mut self, only_dirty: bool) {
+        if self.demo {
+            return;
+        }
+        let Some(user) = self.username() else { return };
+        for s in &mut self.data.servers {
+            if (s.dirty || !only_dirty)
+                && !s.joining
+                && let Err(e) = s.save_cache(&user)
+            {
+                eprintln!("Não consegui salvar o cache de {}: {e:#}", s.name);
+            }
+        }
+    }
+
+    /// Desconecta de tudo e desliga os hosts deste app (sair da conta ou fechar o app).
+    fn disconnect_all(&mut self) {
+        self.save_caches(false);
+        self.data.servers.clear(); // largar os `tx` encerra as conexões
+        let ids: Vec<u64> = self.hosts.keys().copied().collect();
+        for id in ids {
+            self.stop_host(id);
+        }
+    }
+}
+
+/// Liga um host embutido e já pede ao roteador para abrir a porta (UPnP, em segundo plano).
+async fn start_hosting(dir: &std::path::Path, port: u16) -> anyhow::Result<npc_host::Running> {
+    let mut r = npc_host::start_on_free_port(dir, port).await?;
+    r.enable_upnp();
+    Ok(r)
+}
+
+/// Monta o texto do convite com o endereço escolhido e explica para quem ele funciona.
+fn render_invite(app: &AppState, c: &mut Ctx) {
+    use npc_host::upnp::UpnpStatus;
+    let Some((sid, code)) = c.invite_code.clone() else { return };
+    let Some(idx) = c.data.index_of(sid) else { return };
+    let s = &c.data.servers[idx];
+    let routes = if s.hosted.is_some() {
+        let upnp = c.hosts.get(&sid).map(|r| r.upnp_status()).unwrap_or(UpnpStatus::Off);
+        app.set_invite_upnp(
+            match &upnp {
+                UpnpStatus::Open { .. } => "",
+                UpnpStatus::Trying => {
+                    "Tentando abrir a porta no roteador (UPnP)... feche e abra o convite em alguns segundos."
+                }
+                UpnpStatus::BehindCgnat { .. } => {
+                    "Sua operadora usa CGNAT: amigos de outras casas não alcançam este PC direto. Use o Tailscale."
+                }
+                UpnpStatus::Failed(_) | UpnpStatus::Off => {
+                    "O roteador não abriu a porta sozinho (UPnP desligado?). Para amigos de outras casas, use o Tailscale."
+                }
+            }
+            .into(),
+        );
+        npc_host::address_choices(&upnp)
+    } else {
+        // Servidor de outra pessoa: o convite usa o mesmo endereço que eu uso
+        app.set_invite_upnp(SharedString::new());
+        vec![("Convite", s.invite.host.clone())]
+    };
+    let route = (app.get_invite_route().max(0) as usize).min(routes.len() - 1);
+    let inv = Invite { host: routes[route].1.clone(), port: s.invite.port, code, fingerprint: s.invite.fingerprint };
+    let labels: Vec<SharedString> = routes.iter().map(|(l, _)| (*l).into()).collect();
+    c.invite_routes = routes;
+    app.set_invite_route(route as i32);
+    app.set_invite_routes(model(labels));
+    app.set_invite_hint(npc_host::address_hint(&inv.host).into());
+    app.set_invite_text(inv.to_string().into());
+    app.set_invite_busy(false);
+}
+
+fn redraw(ui: &AppWindow, ctx: &Ctx) {
+    refresh(ui, &ctx.data, &ctx.me());
+    refresh_voice(ui, ctx);
+}
+
+/// Atualiza a lista da call (quem está e quem está falando). No modo demo a lista é simulada.
+fn refresh_voice(ui: &AppWindow, ctx: &Ctx) {
+    if ctx.demo {
+        return;
+    }
+    let app = ui.global::<AppState>();
+    let (vs, vc) = (app.get_voice_server(), app.get_voice_channel());
+    let Some(s) = (vs >= 0).then(|| ctx.data.servers.get(vs as usize)).flatten() else { return };
+    let (speaking, me_speaking) = match &ctx.voice {
+        Some(v) => (v.speaking_peers(), v.me_speaking()),
+        None => (vec![], false),
+    };
+    let parts = voice_participants(s, vc as i64, &ctx.me(), &speaking, me_speaking);
+    // Só troca o modelo se algo mudou (evita redesenhar a cada 150 ms à toa)
+    let old = app.get_participants();
+    let same =
+        old.row_count() == parts.len() && parts.iter().enumerate().all(|(i, p)| old.row_data(i).as_ref() == Some(p));
+    if !same {
+        app.set_participants(model(parts));
+    }
+}
+
+/// Servidor aberto na tela (índice e referência).
+fn current(ui: &AppWindow, ctx: &mut Ctx) -> Option<usize> {
+    let i = ui.global::<AppState>().get_current_server();
+    (i >= 0 && (i as usize) < ctx.data.servers.len()).then_some(i as usize)
+}
+
+fn main() -> Result<(), slint::PlatformError> {
+    let snapshot = std::env::var("NPC_SNAPSHOT").ok().map(|p| (p, snapshot::install()));
+    let demo = snapshot.is_some() || std::env::var_os("NPC_DEMO").is_some();
+    let ui = AppWindow::new()?;
+    let app = ui.global::<AppState>();
+    app.set_demo(demo);
+
+    // ---------- Identidade e perfil ----------
+    // No modo demo usa uma identidade descartável, sem tocar no disco.
+    let loaded = if demo {
+        Some(Identity::generate())
+    } else {
+        Identity::load(&Identity::default_path()).unwrap_or_else(|e| {
+            eprintln!("Aviso: {e:#}. Faça login de novo.");
+            None
+        })
+    };
+    let profile = if demo {
+        Profile {
+            name: "Marina".into(),
+            bio: "Jogando e conversando 🎮".into(),
+            status: "online".into(),
+            color: ME_COLOR,
+        }
+    } else {
+        load_profile()
+    };
+
+    let net = if demo {
+        None
+    } else {
+        match Net::new() {
+            Ok(n) => Some(n),
+            Err(e) => {
+                eprintln!("Não consegui iniciar a rede: {e}");
+                None
+            }
+        }
+    };
+
+    let ctx = Rc::new(RefCell::new(Ctx {
+        data: if demo { demo::build(&profile.name) } else { AppData::default() },
+        demo,
+        net,
+        identity: Arc::new(Mutex::new(loaded)),
+        events: Arc::new(Mutex::new(Vec::new())),
+        emit: None,
+        my_name: profile.name.clone(),
+        my_color: rgb(profile.color),
+        my_status: profile.status.clone(),
+        rng: 0x1234_5678,
+        hosts: HashMap::new(),
+        invite_code: None,
+        invite_routes: vec![],
+        voice: None,
+    }));
+
+    // A rede chama `emit` (de outra thread): guarda o evento e acorda a interface.
+    {
+        let mut c = ctx.borrow_mut();
+        let (events, weak) = (c.events.clone(), ui.as_weak());
+        c.emit = Some(Arc::new(move |id, ev| {
+            let first = {
+                let mut q = events.lock().unwrap();
+                q.push((id, ev));
+                q.len() == 1
+            };
+            if first {
+                let _ = weak.upgrade_in_event_loop(|ui| ui.global::<AppState>().invoke_net_poll());
+            }
+        }));
+    }
+
+    {
+        let mut c = ctx.borrow_mut();
+        app.set_my_name(profile.name.as_str().into());
+        app.set_my_initials(initials(&profile.name).into());
+        app.set_my_color(c.my_color);
+        app.set_my_bio(profile.bio.as_str().into());
+        app.set_my_status(profile.status.as_str().into());
+        let id_info = c.identity.lock().unwrap().as_ref().map(|i| (i.username().to_string(), i.public_key()));
+        if let Some((user, pk)) = id_info {
+            app.set_my_username(user.into());
+            app.set_my_fingerprint(pk.fingerprint().into());
+            app.set_logged_in(true);
+            if let Some(w) = c.connect_saved().into_iter().next() {
+                eprintln!("{w}");
+                app.set_toast(w.into());
+            }
+        }
+        redraw(&ui, &c);
+    }
+
+    // ---------- Eventos da rede ----------
+    app.on_net_poll({
+        let (ui, ctx) = (ui.as_weak(), ctx.clone());
+        move || {
+            let ui = ui.unwrap();
+            let app = ui.global::<AppState>();
+            let mut c = ctx.borrow_mut();
+            let events: Vec<(u64, NetEvent)> = std::mem::take(&mut *c.events.lock().unwrap());
+            let mut list_changed = false;
+            for (id, ev) in events {
+                let Some(idx) = c.data.index_of(id) else { continue };
+                let was_joining = c.data.servers[idx].joining;
+                if let NetEvent::Msg(ServerMsg::Error { message, .. }) = &ev {
+                    app.set_toast(message.as_str().into());
+                    app.set_invite_busy(false);
+                }
+                if let NetEvent::Msg(ServerMsg::InviteCreated { code }) = &ev {
+                    if app.get_dialog() == "invite" && app.get_current_server() == idx as i32 {
+                        c.invite_code = Some((id, code.clone()));
+                        render_invite(&app, &mut c);
+                    }
+                    continue;
+                }
+                if let NetEvent::Msg(ServerMsg::Bans(list)) = &ev {
+                    let items: Vec<BanItem> = list
+                        .iter()
+                        .map(|b| BanItem {
+                            key: b.public_key.to_hex().into(),
+                            name: b.display_name.as_str().into(),
+                            reason: b.reason.clone().unwrap_or_default().into(),
+                            date: util::format_time(b.created_at).into(),
+                        })
+                        .collect();
+                    app.set_bans(model(items));
+                    app.set_bans_loading(false);
+                    continue;
+                }
+                if let NetEvent::Msg(m @ ServerMsg::Removed { .. }) = &ev
+                    && let Some(why) = npc_client::net::removed_reason(m)
+                {
+                    app.set_toast(why.into());
+                }
+                let join_failed = match &ev {
+                    NetEvent::JoinFailed(m) if was_joining => Some(m.clone()),
+                    _ => None,
+                };
+                let welcomed = matches!(ev, NetEvent::Welcome(_));
+                let changed = c.data.servers[idx].apply(ev);
+
+                if let Some(reason) = join_failed {
+                    // Convite não funcionou: tira da lista e mostra o erro no diálogo
+                    let s = c.data.servers.remove(idx);
+                    if let Some(dir) = s.hosted {
+                        // Servidor recém-criado que não abriu: desfaz
+                        c.stop_host(s.id);
+                        let _ = delete_host_dir(&dir);
+                    }
+                    app.set_join_busy(false);
+                    app.set_join_error(reason.into());
+                    continue;
+                }
+                if welcomed && !was_joining && app.get_voice_server() == idx as i32 {
+                    // Reconectou no meio da call: entra de novo no mesmo canal
+                    let ch = app.get_voice_channel() as i64;
+                    let (muted, deafened) = (app.get_muted(), app.get_deafened());
+                    let s = &mut c.data.servers[idx];
+                    s.send(ClientMsg::JoinVoice { channel_id: ch });
+                    if muted || deafened {
+                        s.send(ClientMsg::VoiceFlags { muted, deafened });
+                    }
+                }
+                if app.get_voice_server() == idx as i32 && matches!(c.data.servers[idx].status, ConnStatus::Failed(_)) {
+                    c.stop_voice(&ui);
+                }
+                if welcomed {
+                    list_changed = true;
+                    if was_joining {
+                        app.set_join_busy(false);
+                        app.set_join_error(SharedString::new());
+                        app.set_dialog(SharedString::new());
+                        app.set_current_server(idx as i32);
+                        app.set_page("server".into());
+                        let s = &c.data.servers[idx];
+                        app.set_toast(if s.hosted.is_some() {
+                            format!("Servidor {} criado! Chame a galera em \"Convidar pessoas\"", s.name).into()
+                        } else {
+                            format!("Você entrou em {}!", s.name).into()
+                        });
+                    }
+                }
+                // Chegou mensagem no canal que estou vendo: marca como lida
+                let viewing = app.get_page() == "server" && app.get_current_server() == idx as i32;
+                if viewing && changed.messages.is_some() && changed.messages == c.data.servers[idx].current_channel {
+                    c.data.servers[idx].mark_read(changed.messages.unwrap());
+                }
+            }
+            if list_changed {
+                c.save_list();
+            }
+            redraw(&ui, &c);
+        }
+    });
+
+    // ---------- Navegação ----------
+    app.on_open_server({
+        let (ui, ctx) = (ui.as_weak(), ctx.clone());
+        move |i| {
+            let ui = ui.unwrap();
+            let app = ui.global::<AppState>();
+            let mut c = ctx.borrow_mut();
+            let Some(s) = c.data.servers.get_mut(i as usize) else { return };
+            app.set_editing_id(-1);
+            app.set_current_server(i);
+            app.set_page("server".into());
+            if s.current_channel.is_none() {
+                s.current_channel = s.first_text_channel();
+            }
+            if let Some(ch) = s.current_channel {
+                s.mark_read(ch);
+            }
+            redraw(&ui, &c);
+        }
+    });
+
+    app.on_go_home({
+        let (ui, ctx) = (ui.as_weak(), ctx.clone());
+        move || {
+            let ui = ui.unwrap();
+            let app = ui.global::<AppState>();
+            app.set_current_server(-1);
+            app.set_page("home".into());
+            redraw(&ui, &ctx.borrow());
+        }
+    });
+
+    app.on_open_channel({
+        let (ui, ctx) = (ui.as_weak(), ctx.clone());
+        move |ch| {
+            let ui = ui.unwrap();
+            let mut c = ctx.borrow_mut();
+            let Some(idx) = current(&ui, &mut c) else { return };
+            ui.global::<AppState>().set_editing_id(-1);
+            let s = &mut c.data.servers[idx];
+            s.current_channel = Some(ch as i64);
+            s.mark_read(ch as i64);
+            redraw(&ui, &c);
+        }
+    });
+
+    // ---------- Mensagens ----------
+    app.on_send_message({
+        let (ui, ctx) = (ui.as_weak(), ctx.clone());
+        move |text| {
+            let text = text.trim().to_string();
+            if text.is_empty() {
+                return;
+            }
+            let ui = ui.unwrap();
+            let app = ui.global::<AppState>();
+            let mut c = ctx.borrow_mut();
+            let demo = c.demo;
+            let Some(idx) = current(&ui, &mut c) else { return };
+            let s = &mut c.data.servers[idx];
+            let Some(ch) = s.current_channel else { return };
+            if demo {
+                // Sem rede: a mensagem entra direto, como se o host tivesse respondido
+                let id = s.messages.get(&ch).and_then(|v| v.last()).map(|m| m.id + 1).unwrap_or(1);
+                let author_id = s.me.as_ref().map(|u| u.id).unwrap_or(0);
+                let created_at = chrono::Local::now().timestamp_millis();
+                let m = Message {
+                    id,
+                    channel_id: ch,
+                    author_id,
+                    content: Some(text),
+                    created_at,
+                    edited_at: None,
+                    hidden: false,
+                };
+                s.apply(NetEvent::Msg(ServerMsg::MessageCreated(m)));
+            } else if !s.send(ClientMsg::SendMessage { channel_id: ch, content: text }) {
+                app.set_toast("Sem conexão com o host. A mensagem não foi enviada.".into());
+            }
+            // No modo real, a mensagem aparece quando o host confirmar (MessageCreated)
+            redraw(&ui, &c);
+        }
+    });
+
+    app.on_load_older({
+        let (ui, ctx) = (ui.as_weak(), ctx.clone());
+        move || {
+            let ui = ui.unwrap();
+            let mut c = ctx.borrow_mut();
+            let Some(idx) = current(&ui, &mut c) else { return };
+            let s = &c.data.servers[idx];
+            let Some(ch) = s.current_channel else { return };
+            let before = s.messages.get(&ch).and_then(|v| v.first()).map(|m| m.id);
+            s.send(ClientMsg::FetchHistory { channel_id: ch, before, limit: 50 });
+        }
+    });
+
+    app.on_edit_message({
+        let (ui, ctx) = (ui.as_weak(), ctx.clone());
+        move |id, text| {
+            let text = text.trim().to_string();
+            let ui = ui.unwrap();
+            let app = ui.global::<AppState>();
+            let mut c = ctx.borrow_mut();
+            let demo = c.demo;
+            let Some(idx) = current(&ui, &mut c) else { return };
+            let s = &mut c.data.servers[idx];
+            if text.is_empty() {
+                app.set_pending_delete(id);
+                app.set_dialog("delete-message".into());
+                return;
+            }
+            if demo {
+                let Some(ch) = s.current_channel else { return };
+                let old = s.messages.get(&ch).and_then(|v| v.iter().find(|m| m.id == id as i64)).cloned();
+                if let Some(mut m) = old {
+                    m.content = Some(text);
+                    m.edited_at = Some(chrono::Local::now().timestamp_millis());
+                    s.apply(NetEvent::Msg(ServerMsg::MessageEdited(m)));
+                }
+            } else if !s.send(ClientMsg::EditMessage { message_id: id as i64, content: text }) {
+                app.set_toast("Sem conexão com o host. A edição não foi salva.".into());
+            }
+            redraw(&ui, &c);
+        }
+    });
+
+    app.on_delete_message({
+        let (ui, ctx) = (ui.as_weak(), ctx.clone());
+        move |id| {
+            let ui = ui.unwrap();
+            let app = ui.global::<AppState>();
+            let mut c = ctx.borrow_mut();
+            let demo = c.demo;
+            let Some(idx) = current(&ui, &mut c) else { return };
+            let s = &mut c.data.servers[idx];
+            if demo {
+                if let Some(ch) = s.current_channel {
+                    s.apply(NetEvent::Msg(ServerMsg::MessageDeleted { channel_id: ch, message_id: id as i64 }));
+                }
+            } else if !s.send(ClientMsg::DeleteMessage { message_id: id as i64 }) {
+                app.set_toast("Sem conexão com o host. A mensagem não foi apagada.".into());
+            }
+            redraw(&ui, &c);
+        }
+    });
+
+    // ---------- Servidores ----------
+    app.on_join_invite({
+        let (ui, ctx) = (ui.as_weak(), ctx.clone());
+        move |text| {
+            let ui = ui.unwrap();
+            let app = ui.global::<AppState>();
+            let mut c = ctx.borrow_mut();
+            if c.demo {
+                app.set_join_error("No modo demonstração o app não conecta em hosts.".into());
+                return;
+            }
+            let invite = match Invite::parse(&text) {
+                Ok(i) => i,
+                Err(e) => {
+                    app.set_join_error(format!("Convite inválido: {e}").into());
+                    return;
+                }
+            };
+            if let Some(idx) = c.data.find_by_fingerprint(&invite.fingerprint) {
+                app.set_dialog(SharedString::new());
+                app.set_join_error(SharedString::new());
+                drop(c);
+                app.invoke_open_server(idx as i32);
+                app.set_toast("Você já está nesse servidor".into());
+                return;
+            }
+            let id = c.data.new_id();
+            let mut s = ServerConn::new(id, invite, "Entrando...".into());
+            s.joining = true;
+            c.data.servers.push(s);
+            let idx = c.data.servers.len() - 1;
+            c.connect(idx, true);
+            app.set_join_busy(true);
+            app.set_join_error(SharedString::new());
+            redraw(&ui, &c);
+        }
+    });
+
+    app.on_leave_server({
+        let (ui, ctx) = (ui.as_weak(), ctx.clone());
+        move || {
+            let ui = ui.unwrap();
+            let app = ui.global::<AppState>();
+            let mut c = ctx.borrow_mut();
+            let Some(idx) = current(&ui, &mut c) else { return };
+            if app.get_voice_server() == idx as i32 {
+                drop(c);
+                app.invoke_leave_voice();
+                c = ctx.borrow_mut();
+            }
+            // Avisa o host que saí (somo da lista dos outros); depois largar o `tx` desconecta
+            c.data.servers[idx].send(ClientMsg::Leave);
+            let s = c.data.servers.remove(idx);
+            if let Some(u) = c.username() {
+                delete_cache(&u, &s.invite.fingerprint);
+            }
+            c.save_list();
+            app.set_current_server(-1);
+            app.set_page("home".into());
+            app.set_toast(format!("Você saiu de {}", s.name).into());
+            redraw(&ui, &c);
+        }
+    });
+
+    app.on_create_invite({
+        let (ui, ctx) = (ui.as_weak(), ctx.clone());
+        move || {
+            let ui = ui.unwrap();
+            let app = ui.global::<AppState>();
+            let mut c = ctx.borrow_mut();
+            let Some(idx) = current(&ui, &mut c) else { return };
+            let s = &c.data.servers[idx];
+            app.set_invite_text(SharedString::new());
+            if c.demo {
+                app.set_invite_text("npc://100.94.226.114:7777/K7P3MX9Q#4f1c…(modo demonstração)".into());
+                app.set_invite_hint(npc_host::address_hint("100.94.226.114").into());
+                app.set_invite_routes(model(vec!["Tailscale".into(), "Rede local".into()]));
+                app.set_invite_upnp(
+                    "O roteador não abriu a porta sozinho (UPnP desligado?). Para amigos de outras casas, use o Tailscale."
+                        .into(),
+                );
+                return;
+            }
+            let expires_in_hours = match app.get_invite_expiry() {
+                0 => Some(24),
+                1 => Some(24 * 7),
+                _ => None,
+            };
+            if s.send(ClientMsg::CreateInvite { max_uses: None, expires_in_hours }) {
+                app.set_invite_busy(true);
+                app.set_invite_hint(SharedString::new());
+            } else {
+                app.set_invite_busy(false);
+                app.set_invite_hint("Sem conexão com o host: não dá para gerar convite agora.".into());
+            }
+        }
+    });
+
+    app.on_invite_route_changed({
+        let (ui, ctx) = (ui.as_weak(), ctx.clone());
+        move || {
+            let ui = ui.unwrap();
+            render_invite(&ui.global::<AppState>(), &mut ctx.borrow_mut());
+        }
+    });
+
+    // ---------- Moderação (dono) ----------
+    let moderate = {
+        let (ui, ctx) = (ui.as_weak(), ctx.clone());
+        move |msg: ClientMsg| {
+            let ui = ui.unwrap();
+            let mut c = ctx.borrow_mut();
+            let Some(idx) = current(&ui, &mut c) else { return };
+            if c.demo {
+                ui.global::<AppState>().set_toast("No modo demonstração não dá para moderar.".into());
+            } else if !c.data.servers[idx].send(msg) {
+                ui.global::<AppState>().set_toast("Sem conexão com o host.".into());
+            }
+        }
+    };
+    app.on_mute_member({
+        let moderate = moderate.clone();
+        move |id, minutes| moderate(ClientMsg::Mute { user_id: id as i64, minutes: minutes.max(0) as u32 })
+    });
+    app.on_kick_member({
+        let moderate = moderate.clone();
+        move |id| moderate(ClientMsg::Kick { user_id: id as i64 })
+    });
+    app.on_ban_member({
+        let moderate = moderate.clone();
+        move |id, reason| {
+            let reason = reason.trim().to_string();
+            moderate(ClientMsg::Ban { user_id: id as i64, reason: (!reason.is_empty()).then_some(reason) })
+        }
+    });
+    app.on_open_bans({
+        let (ui, moderate) = (ui.as_weak(), moderate.clone());
+        move || {
+            let ui = ui.unwrap();
+            let app = ui.global::<AppState>();
+            app.set_bans(model(vec![]));
+            app.set_bans_loading(true);
+            app.set_dialog("bans".into());
+            moderate(ClientMsg::ListBans);
+        }
+    });
+    app.on_unban({
+        let moderate = moderate.clone();
+        move |key| {
+            if let Ok(public_key) = npc_common::PublicKey::from_hex(&key) {
+                moderate(ClientMsg::Unban { public_key });
+            }
+        }
+    });
+
+    app.on_create_server({
+        let (ui, ctx) = (ui.as_weak(), ctx.clone());
+        move |name, desc| {
+            let ui = ui.unwrap();
+            let app = ui.global::<AppState>();
+            let mut c = ctx.borrow_mut();
+            if c.demo {
+                app.set_join_error("No modo demonstração o app não cria servidores.".into());
+                return;
+            }
+            let Some(owner) = c.identity.lock().unwrap().as_ref().map(|i| i.public_key()) else { return };
+            let Some(net) = &c.net else { return };
+            // Cria a pasta e o banco do servidor e liga o host aqui dentro
+            let dir = new_host_dir();
+            let created = net
+                .block_on(npc_host::init(&dir, &name, &desc, &owner))
+                .and_then(|fp| Ok((fp, net.block_on(start_hosting(&dir, 0))?)));
+            let (fp, running) = match created {
+                Ok(x) => x,
+                Err(e) => {
+                    let _ = delete_host_dir(&dir);
+                    app.set_join_error(format!("Não consegui criar o servidor: {e:#}").into());
+                    return;
+                }
+            };
+            let id = c.data.new_id();
+            // O app fala com o próprio host pelo 127.0.0.1; o dono entra sem convite.
+            let invite = Invite {
+                host: "127.0.0.1".into(),
+                port: running.local_addr.port(),
+                code: String::new(),
+                fingerprint: fp,
+            };
+            c.hosts.insert(id, running);
+            let mut s = ServerConn::new(id, invite, name.trim().to_string());
+            s.joining = true;
+            s.hosted = Some(dir);
+            c.data.servers.push(s);
+            let idx = c.data.servers.len() - 1;
+            c.connect(idx, true);
+            app.set_join_busy(true);
+            app.set_join_error(SharedString::new());
+            redraw(&ui, &c);
+        }
+    });
+
+    app.on_delete_server({
+        let (ui, ctx) = (ui.as_weak(), ctx.clone());
+        move || {
+            let ui = ui.unwrap();
+            let app = ui.global::<AppState>();
+            let mut c = ctx.borrow_mut();
+            let Some(idx) = current(&ui, &mut c) else { return };
+            if c.data.servers[idx].hosted.is_none() {
+                return;
+            }
+            if app.get_voice_server() == idx as i32 {
+                drop(c);
+                app.invoke_leave_voice();
+                c = ctx.borrow_mut();
+            }
+            let s = c.data.servers.remove(idx);
+            c.stop_host(s.id);
+            if let Some(u) = c.username() {
+                delete_cache(&u, &s.invite.fingerprint);
+            }
+            let result = s.hosted.as_deref().map(delete_host_dir).unwrap_or(Ok(()));
+            c.save_list();
+            app.set_dialog(SharedString::new());
+            app.set_current_server(-1);
+            app.set_page("home".into());
+            app.set_toast(match result {
+                Ok(()) => format!("Servidor {} apagado", s.name).into(),
+                Err(e) => format!("Servidor removido, mas a pasta não foi apagada: {e}").into(),
+            });
+            redraw(&ui, &c);
+        }
+    });
+
+    // ---------- Voz (de verdade; simulada no modo demo) ----------
+    let speak_timer = Rc::new(Timer::default());
+
+    app.on_join_voice({
+        let (ui, ctx, timer) = (ui.as_weak(), ctx.clone(), speak_timer.clone());
+        move |ch| {
+            let ui_s = ui.unwrap();
+            let app = ui_s.global::<AppState>();
+            let mut c = ctx.borrow_mut();
+            let Some(idx) = current(&ui_s, &mut c) else { return };
+            if app.get_voice_server() == idx as i32 && app.get_voice_channel() == ch {
+                return;
+            }
+            let s = &c.data.servers[idx];
+            let ch_name = s.channels.iter().find(|x| x.id == ch as i64).map(|x| x.name.clone()).unwrap_or_default();
+            let label = format!("{ch_name} · {}", s.name);
+
+            if c.demo {
+                let my_id = s.me.as_ref().map(|u| u.id);
+                let mut parts = vec![VoiceParticipant {
+                    name: c.my_name.as_str().into(),
+                    initials: initials(&c.my_name).into(),
+                    color: c.my_color,
+                    speaking: false,
+                    muted: app.get_muted(),
+                    me: true,
+                }];
+                for m in s.members.iter().filter(|m| m.online && Some(m.id) != my_id).take(2) {
+                    parts.push(VoiceParticipant {
+                        name: m.display_name.as_str().into(),
+                        initials: initials(&m.display_name).into(),
+                        color: color_for(&m.public_key),
+                        speaking: false,
+                        muted: false,
+                        me: false,
+                    });
+                }
+                app.set_voice_channel_name(label.into());
+                app.set_voice_server(idx as i32);
+                app.set_voice_channel(ch);
+                app.set_sharing(false);
+                app.set_participants(model(parts));
+
+                // Simula quem está falando
+                let (ui, ctx) = (ui.clone(), ctx.clone());
+                timer.start(TimerMode::Repeated, std::time::Duration::from_millis(450), move || {
+                    let Some(ui) = ui.upgrade() else { return };
+                    let app = ui.global::<AppState>();
+                    let parts = app.get_participants();
+                    let mut c = ctx.borrow_mut();
+                    for i in 0..parts.row_count() {
+                        let mut p = parts.row_data(i).unwrap();
+                        c.rng = c.rng.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+                        let talk = (c.rng >> 24) % 3 == 0;
+                        p.speaking = talk && !p.muted && !(p.me && app.get_deafened());
+                        parts.set_row_data(i, p);
+                    }
+                });
+                return;
+            }
+
+            if s.status != ConnStatus::Online {
+                app.set_toast("Sem conexão com este servidor agora".into());
+                return;
+            }
+            // Em call em outro servidor: sai de lá (o áudio vai por outra conexão)
+            let switching_server = app.get_voice_server() >= 0 && app.get_voice_server() != idx as i32;
+            if switching_server {
+                c.stop_voice(&ui_s);
+            }
+            if c.voice.is_none() {
+                let Some(link) = c.data.servers[idx].voice_link.clone() else { return };
+                match VoiceEngine::start(link.out.clone()) {
+                    Ok(engine) => {
+                        if let Some(w) = &engine.warning {
+                            app.set_toast(w.as_str().into());
+                        }
+                        *link.sink.lock().unwrap() = Some(engine.incoming());
+                        c.voice = Some(engine);
+                    }
+                    Err(e) => {
+                        app.set_toast(format!("Não deu para entrar na call: {e:#}").into());
+                        return;
+                    }
+                }
+            }
+            c.data.servers[idx].send(ClientMsg::JoinVoice { channel_id: ch as i64 });
+            app.set_voice_channel_name(label.into());
+            app.set_voice_server(idx as i32);
+            app.set_voice_channel(ch);
+            app.set_sharing(false);
+            c.send_voice_flags(&ui_s);
+            refresh_voice(&ui_s, &c);
+
+            // Quem está falando: lê os níveis do motor de áudio
+            let (ui, ctx) = (ui.clone(), ctx.clone());
+            timer.start(TimerMode::Repeated, std::time::Duration::from_millis(150), move || {
+                let Some(ui) = ui.upgrade() else { return };
+                let Ok(c) = ctx.try_borrow() else { return };
+                let app = ui.global::<AppState>();
+                let vs = app.get_voice_server();
+                if let (Some(v), Some(s)) = (&c.voice, (vs >= 0).then(|| c.data.servers.get(vs as usize)).flatten()) {
+                    let vc = app.get_voice_channel() as i64;
+                    let ids: Vec<i64> = s.voice.iter().filter(|m| m.channel_id == vc).map(|m| m.user_id).collect();
+                    v.retain_peers(&ids);
+                }
+                refresh_voice(&ui, &c);
+            });
+        }
+    });
+
+    app.on_leave_voice({
+        let (ui, ctx, timer) = (ui.as_weak(), ctx.clone(), speak_timer.clone());
+        move || {
+            timer.stop();
+            let ui = ui.unwrap();
+            ctx.borrow_mut().stop_voice(&ui);
+            redraw(&ui, &ctx.borrow());
+        }
+    });
+
+    let update_me = {
+        let ui = ui.as_weak();
+        move || {
+            let ui = ui.unwrap();
+            let app = ui.global::<AppState>();
+            let parts = app.get_participants();
+            if parts.row_count() > 0 {
+                let mut me = parts.row_data(0).unwrap();
+                me.muted = app.get_muted();
+                parts.set_row_data(0, me);
+            }
+        }
+    };
+
+    app.on_toggle_mute({
+        let (ui, ctx, update_me) = (ui.as_weak(), ctx.clone(), update_me.clone());
+        move || {
+            let ui = ui.unwrap();
+            let app = ui.global::<AppState>();
+            let m = !app.get_muted();
+            app.set_muted(m);
+            if !m {
+                app.set_deafened(false);
+            }
+            ctx.borrow_mut().send_voice_flags(&ui);
+            update_me();
+        }
+    });
+
+    app.on_toggle_deafen({
+        let (ui, ctx) = (ui.as_weak(), ctx.clone());
+        move || {
+            let ui = ui.unwrap();
+            let app = ui.global::<AppState>();
+            let d = !app.get_deafened();
+            app.set_deafened(d);
+            app.set_muted(d);
+            ctx.borrow_mut().send_voice_flags(&ui);
+            update_me();
+        }
+    });
+
+    app.on_toggle_share({
+        let ui = ui.as_weak();
+        move || ui.unwrap().global::<AppState>().set_toast("Compartilhar tela: em breve (P2)".into())
+    });
+
+    // ---------- Perfil ----------
+    app.on_save_profile({
+        let (ui, ctx) = (ui.as_weak(), ctx.clone());
+        move |name, bio, status| {
+            let ui = ui.unwrap();
+            let app = ui.global::<AppState>();
+            let name = name.trim().to_string();
+            if name.is_empty() {
+                app.set_toast("O nome não pode ficar vazio".into());
+                return;
+            }
+            let mut c = ctx.borrow_mut();
+            let renamed = c.my_name != name;
+            c.my_name = name.clone();
+            c.my_color = app.get_my_color();
+            c.my_status = status.to_string();
+            let saved = save_profile(&Profile {
+                name: name.clone(),
+                bio: bio.to_string(),
+                status: status.to_string(),
+                color: color_hex(c.my_color),
+            });
+            app.set_my_name(name.as_str().into());
+            app.set_my_initials(initials(&name).into());
+            app.set_my_bio(bio);
+            app.set_my_status(status);
+            // O nome vai para os hosts no login: reconecta para todos verem o nome novo
+            if renamed && !c.demo {
+                for i in 0..c.data.servers.len() {
+                    if c.data.servers[i].tx.is_some() {
+                        c.connect(i, false);
+                    }
+                }
+            }
+            redraw(&ui, &c);
+            app.set_toast(match saved {
+                Ok(()) => "Perfil salvo".into(),
+                Err(e) => format!("Não consegui salvar o perfil: {e}").into(),
+            });
+        }
+    });
+
+    // ---------- Login ----------
+    app.on_login_problems(|user, pass| {
+        if user.trim().is_empty() {
+            return SharedString::new();
+        }
+        if let Err(e) = check_username(&user) {
+            return e.into();
+        }
+        password_problems(&user, &pass).join(", ").into()
+    });
+
+    app.on_login({
+        let (ui, identity) = (ui.as_weak(), ctx.borrow().identity.clone());
+        move |user, pass, confirm| {
+            let ui_s = ui.unwrap();
+            let app = ui_s.global::<AppState>();
+            if pass != confirm {
+                app.set_login_error("As senhas não conferem".into());
+                return;
+            }
+            app.set_login_busy(true);
+            app.set_login_error(SharedString::new());
+            // O Argon2 leva ~0,3 s: roda fora da thread da interface para não travar a tela.
+            let (ui, identity) = (ui.clone(), identity.clone());
+            std::thread::spawn(move || {
+                let result = Identity::from_login(&user, &pass).and_then(|id| {
+                    id.save(&Identity::default_path())?;
+                    Ok(id)
+                });
+                let _ = ui.upgrade_in_event_loop(move |ui| {
+                    let app = ui.global::<AppState>();
+                    app.set_login_busy(false);
+                    match result {
+                        Ok(id) => {
+                            *identity.lock().unwrap() = Some(id);
+                            app.invoke_logged_in_done();
+                        }
+                        Err(e) => app.set_login_error(format!("{e}").into()),
+                    }
+                });
+            });
+        }
+    });
+
+    app.on_logged_in_done({
+        let (ui, ctx) = (ui.as_weak(), ctx.clone());
+        move || {
+            let ui = ui.unwrap();
+            let app = ui.global::<AppState>();
+            let mut c = ctx.borrow_mut();
+            let Some((user, pk)) =
+                c.identity.lock().unwrap().as_ref().map(|i| (i.username().to_string(), i.public_key()))
+            else {
+                return;
+            };
+            app.set_my_username(user.as_str().into());
+            app.set_my_fingerprint(pk.fingerprint().into());
+            // Primeira vez neste PC: o nome de exibição começa igual ao usuário.
+            if !profile::profile_path().exists() {
+                let name = capitalize(&user);
+                c.my_name = name.clone();
+                let _ = save_profile(&Profile {
+                    name: name.clone(),
+                    bio: String::new(),
+                    status: "online".into(),
+                    color: color_hex(c.my_color),
+                });
+                app.set_my_name(name.as_str().into());
+                app.set_my_initials(initials(&name).into());
+            }
+            let warnings = c.connect_saved();
+            app.set_logged_in(true);
+            app.set_toast(warnings.into_iter().next().unwrap_or_else(|| format!("Bem-vindo, @{user}!")).into());
+            redraw(&ui, &c);
+        }
+    });
+
+    app.on_logout({
+        let (ui, ctx) = (ui.as_weak(), ctx.clone());
+        move || {
+            let ui = ui.unwrap();
+            let app = ui.global::<AppState>();
+            if let Err(e) = Identity::forget(&Identity::default_path()) {
+                app.set_toast(format!("{e}").into());
+                return;
+            }
+            app.invoke_leave_voice();
+            let mut c = ctx.borrow_mut();
+            c.disconnect_all();
+            *c.identity.lock().unwrap() = None;
+            app.set_dialog(SharedString::new());
+            app.set_current_server(-1);
+            app.set_page("home".into());
+            app.set_my_username(SharedString::new());
+            app.set_my_fingerprint(SharedString::new());
+            app.set_logged_in(false);
+            redraw(&ui, &c);
+        }
+    });
+
+    app.on_quit(|| {
+        let _ = slint::quit_event_loop();
+    });
+
+    // Atalho para desenvolvimento: NPC_DEMO="server,voice,profile,light"
+    if let Ok(demo_steps) = std::env::var("NPC_DEMO") {
+        for step in demo_steps.split(',') {
+            match step.trim() {
+                "server" => app.invoke_open_server(0),
+                "voice" => {
+                    let voice =
+                        ctx.borrow().data.servers.first().and_then(|s| {
+                            s.channels.iter().find(|c| c.kind == ChannelKind::Voice).map(|c| c.id as i32)
+                        });
+                    if let Some(v) = voice {
+                        app.invoke_join_voice(v);
+                    }
+                }
+                "profile" => app.invoke_open_profile(),
+                "login" => app.set_logged_in(false),
+                "join" => app.set_dialog("join".into()),
+                "create" => app.set_dialog("create".into()),
+                "invite" => app.invoke_open_invite(),
+                "edit" => {
+                    // Edita a última mensagem minha do canal aberto
+                    let msgs = app.get_messages();
+                    if let Some(m) = (0..msgs.row_count()).rev().filter_map(|i| msgs.row_data(i)).find(|m| m.can_edit) {
+                        app.set_editing_id(m.id);
+                    }
+                }
+                "offline" => {
+                    let mut c = ctx.borrow_mut();
+                    if let Some(s) = c.data.servers.first_mut() {
+                        s.apply(NetEvent::Disconnected("o host não respondeu".into()));
+                    }
+                    redraw(&ui, &c);
+                }
+                "light" => ui.global::<Theme>().set_mode(2),
+                "dark" => ui.global::<Theme>().set_mode(1),
+                _ => {}
+            }
+        }
+    }
+
+    if let Some((path, window)) = snapshot {
+        ui.show()?;
+        snapshot::render_to_file(&window, &path).expect("falha ao salvar snapshot");
+        return Ok(());
+    }
+
+    // Salva o cache de tempos em tempos (e ao fechar)
+    let cache_timer = Timer::default();
+    cache_timer.start(TimerMode::Repeated, std::time::Duration::from_secs(30), {
+        let ctx = ctx.clone();
+        move || ctx.borrow_mut().save_caches(true)
+    });
+
+    ui.run()?;
+    // Janela fechada: salva tudo e desliga os servidores deste PC com calma
+    ctx.borrow_mut().disconnect_all();
+    Ok(())
+}

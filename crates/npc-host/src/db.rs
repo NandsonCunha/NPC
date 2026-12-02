@@ -1,0 +1,420 @@
+//! Acesso ao SQLite do host.
+
+use std::path::Path;
+use std::str::FromStr;
+use std::time::Duration;
+
+use anyhow::{Context, Result};
+use npc_common::PublicKey;
+use npc_common::protocol::{Channel, ChannelKind, Message, ReadState, ServerInfo};
+use sqlx::sqlite::{SqliteConnectOptions, SqliteJournalMode, SqlitePoolOptions, SqliteRow, SqliteSynchronous};
+use sqlx::{Row, SqlitePool};
+
+pub fn now_ms() -> i64 {
+    std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_millis() as i64).unwrap_or(0)
+}
+
+pub async fn open(path: &Path) -> Result<SqlitePool> {
+    let opts = SqliteConnectOptions::from_str(&format!("sqlite://{}", path.display()))?
+        .create_if_missing(true)
+        .journal_mode(SqliteJournalMode::Wal)
+        .synchronous(SqliteSynchronous::Normal)
+        .foreign_keys(true)
+        .busy_timeout(Duration::from_secs(5));
+    let pool = SqlitePoolOptions::new()
+        .max_connections(4)
+        .connect_with(opts)
+        .await
+        .with_context(|| format!("não consegui abrir o banco {}", path.display()))?;
+    sqlx::migrate!("./migrations").run(&pool).await.context("falha ao atualizar o esquema do banco")?;
+    Ok(pool)
+}
+
+// ---------- Servidor ----------
+
+pub async fn server_initialized(db: &SqlitePool) -> Result<bool> {
+    Ok(sqlx::query("SELECT 1 FROM server_info WHERE id = 1").fetch_optional(db).await?.is_some())
+}
+
+pub async fn init_server(db: &SqlitePool, name: &str, description: &str, owner: &PublicKey) -> Result<()> {
+    let now = now_ms();
+    let mut tx = db.begin().await?;
+    sqlx::query("INSERT INTO server_info (id, name, description, owner_public_key, created_at) VALUES (1, ?, ?, ?, ?)")
+        .bind(name)
+        .bind(description)
+        .bind(owner.0.as_slice())
+        .bind(now)
+        .execute(&mut *tx)
+        .await?;
+    for (pos, (name, kind)) in [("geral", "text"), ("Voz geral", "voice")].into_iter().enumerate() {
+        sqlx::query("INSERT INTO channels (name, kind, position, created_at) VALUES (?, ?, ?, ?)")
+            .bind(name)
+            .bind(kind)
+            .bind(pos as i64)
+            .bind(now)
+            .execute(&mut *tx)
+            .await?;
+    }
+    tx.commit().await?;
+    Ok(())
+}
+
+pub async fn server_info(db: &SqlitePool) -> Result<(ServerInfo, PublicKey)> {
+    let row = sqlx::query("SELECT name, description, owner_public_key FROM server_info WHERE id = 1")
+        .fetch_one(db)
+        .await
+        .context("servidor ainda não foi criado (rode `npc-host init`)")?;
+    let owner: Vec<u8> = row.get("owner_public_key");
+    Ok((ServerInfo { name: row.get("name"), description: row.get("description") }, PublicKey::from_slice(&owner)?))
+}
+
+// ---------- Usuários ----------
+
+pub struct UserRow {
+    pub id: i64,
+    pub public_key: PublicKey,
+    pub display_name: String,
+    /// Ainda é membro (não saiu nem foi expulso).
+    pub member: bool,
+    pub muted_until: Option<i64>,
+}
+
+impl UserRow {
+    pub fn is_muted(&self) -> bool {
+        self.muted_until.is_some_and(|t| t > now_ms())
+    }
+}
+
+fn user_from_row(r: &SqliteRow) -> Result<UserRow> {
+    let pk: Vec<u8> = r.get("public_key");
+    let left: Option<i64> = r.get("left_at");
+    Ok(UserRow {
+        id: r.get("id"),
+        public_key: PublicKey::from_slice(&pk)?,
+        display_name: r.get("display_name"),
+        member: left.is_none(),
+        muted_until: r.get("muted_until"),
+    })
+}
+
+pub async fn user_by_id(db: &SqlitePool, id: i64) -> Result<Option<UserRow>> {
+    let row = sqlx::query("SELECT id, public_key, display_name, left_at, muted_until FROM users WHERE id = ?")
+        .bind(id)
+        .fetch_optional(db)
+        .await?;
+    row.as_ref().map(user_from_row).transpose()
+}
+
+pub async fn user_by_key(db: &SqlitePool, pk: &PublicKey) -> Result<Option<UserRow>> {
+    let row = sqlx::query("SELECT id, public_key, display_name, left_at, muted_until FROM users WHERE public_key = ?")
+        .bind(pk.0.as_slice())
+        .fetch_optional(db)
+        .await?;
+    row.as_ref().map(user_from_row).transpose()
+}
+
+/// Só quem ainda é membro.
+pub async fn members(db: &SqlitePool) -> Result<Vec<UserRow>> {
+    let rows = sqlx::query(
+        "SELECT id, public_key, display_name, left_at, muted_until FROM users WHERE left_at IS NULL ORDER BY id",
+    )
+    .fetch_all(db)
+    .await?;
+    rows.iter().map(user_from_row).collect()
+}
+
+/// Silencia até `until` (Unix ms) ou tira o silêncio (`None`).
+pub async fn set_muted(db: &SqlitePool, id: i64, until: Option<i64>) -> Result<()> {
+    sqlx::query("UPDATE users SET muted_until = ? WHERE id = ?").bind(until).bind(id).execute(db).await?;
+    Ok(())
+}
+
+/// Deixa de ser membro (saiu, expulso ou banido). As mensagens continuam.
+pub async fn remove_member(db: &SqlitePool, id: i64) -> Result<()> {
+    let mut tx = db.begin().await?;
+    sqlx::query("UPDATE users SET left_at = ? WHERE id = ?").bind(now_ms()).bind(id).execute(&mut *tx).await?;
+    sqlx::query("DELETE FROM read_states WHERE user_id = ?").bind(id).execute(&mut *tx).await?;
+    tx.commit().await?;
+    Ok(())
+}
+
+/// Cria o usuário consumindo um uso do convite, numa transação só.
+/// Retorna `None` se o convite não for (mais) válido. `invite = None` só para o dono.
+pub async fn create_user(db: &SqlitePool, pk: &PublicKey, name: &str, invite: Option<&str>) -> Result<Option<i64>> {
+    let now = now_ms();
+    let mut tx = db.begin().await?;
+    if let Some(code) = invite {
+        let used = sqlx::query(
+            "UPDATE invites SET uses = uses + 1
+             WHERE code = ? AND (max_uses IS NULL OR uses < max_uses) AND (expires_at IS NULL OR expires_at > ?)",
+        )
+        .bind(code)
+        .bind(now)
+        .execute(&mut *tx)
+        .await?;
+        if used.rows_affected() != 1 {
+            return Ok(None);
+        }
+    }
+    // Quem já foi membro e voltou com convite reaproveita o mesmo usuário (e as mensagens antigas).
+    let id: i64 = sqlx::query_scalar(
+        "INSERT INTO users (public_key, display_name, joined_at, last_seen_at) VALUES (?, ?, ?, ?)
+         ON CONFLICT(public_key) DO UPDATE SET left_at = NULL, display_name = excluded.display_name,
+             joined_at = excluded.joined_at, last_seen_at = excluded.last_seen_at
+         RETURNING id",
+    )
+    .bind(pk.0.as_slice())
+    .bind(name)
+    .bind(now)
+    .bind(now)
+    .fetch_one(&mut *tx)
+    .await?;
+    tx.commit().await?;
+    Ok(Some(id))
+}
+
+pub async fn touch_user(db: &SqlitePool, id: i64, name: Option<&str>) -> Result<()> {
+    sqlx::query("UPDATE users SET display_name = COALESCE(?, display_name), last_seen_at = ? WHERE id = ?")
+        .bind(name)
+        .bind(now_ms())
+        .bind(id)
+        .execute(db)
+        .await?;
+    Ok(())
+}
+
+// ---------- Convites e bans ----------
+
+pub async fn invite_is_valid(db: &SqlitePool, code: &str) -> Result<bool> {
+    let row = sqlx::query(
+        "SELECT 1 FROM invites WHERE code = ? AND (max_uses IS NULL OR uses < max_uses) AND (expires_at IS NULL OR expires_at > ?)",
+    )
+    .bind(code)
+    .bind(now_ms())
+    .fetch_optional(db)
+    .await?;
+    Ok(row.is_some())
+}
+
+/// Código de 8 caracteres sem letras ambíguas (sem 0/O, 1/I/L).
+pub fn new_invite_code() -> String {
+    const ALPHABET: &[u8] = b"23456789ABCDEFGHJKMNPQRSTUVWXYZ";
+    let mut raw = [0u8; 8];
+    getrandom::getrandom(&mut raw).expect("sem números aleatórios");
+    raw.iter().map(|b| ALPHABET[*b as usize % ALPHABET.len()] as char).collect()
+}
+
+pub async fn create_invite(
+    db: &SqlitePool,
+    created_by: Option<i64>,
+    max_uses: Option<i64>,
+    expires_at: Option<i64>,
+) -> Result<String> {
+    let code = new_invite_code();
+    sqlx::query("INSERT INTO invites (code, created_by, created_at, expires_at, max_uses) VALUES (?, ?, ?, ?, ?)")
+        .bind(&code)
+        .bind(created_by)
+        .bind(now_ms())
+        .bind(expires_at)
+        .bind(max_uses)
+        .execute(db)
+        .await?;
+    Ok(code)
+}
+
+pub async fn is_banned(db: &SqlitePool, pk: &PublicKey) -> Result<bool> {
+    Ok(sqlx::query("SELECT 1 FROM bans WHERE public_key = ?").bind(pk.0.as_slice()).fetch_optional(db).await?.is_some())
+}
+
+pub async fn unban(db: &SqlitePool, pk: &PublicKey) -> Result<bool> {
+    Ok(sqlx::query("DELETE FROM bans WHERE public_key = ?").bind(pk.0.as_slice()).execute(db).await?.rows_affected()
+        > 0)
+}
+
+pub async fn bans(db: &SqlitePool) -> Result<Vec<npc_common::protocol::BanInfo>> {
+    let rows = sqlx::query(
+        "SELECT b.public_key, b.reason, b.created_at, u.display_name
+         FROM bans b LEFT JOIN users u ON u.public_key = b.public_key
+         ORDER BY b.created_at DESC",
+    )
+    .fetch_all(db)
+    .await?;
+    rows.iter()
+        .map(|r| {
+            let pk: Vec<u8> = r.get("public_key");
+            let name: Option<String> = r.get("display_name");
+            Ok(npc_common::protocol::BanInfo {
+                public_key: PublicKey::from_slice(&pk)?,
+                display_name: name.unwrap_or_else(|| "Desconhecido".into()),
+                reason: r.get("reason"),
+                created_at: r.get("created_at"),
+            })
+        })
+        .collect()
+}
+
+pub async fn ban(db: &SqlitePool, pk: &PublicKey, by: Option<i64>, reason: Option<&str>) -> Result<()> {
+    sqlx::query("INSERT OR REPLACE INTO bans (public_key, banned_by, reason, created_at) VALUES (?, ?, ?, ?)")
+        .bind(pk.0.as_slice())
+        .bind(by)
+        .bind(reason)
+        .bind(now_ms())
+        .execute(db)
+        .await?;
+    Ok(())
+}
+
+// ---------- Canais ----------
+
+/// Canais, com a última mensagem que `viewer` pode ver (`admin` vê as ocultas também).
+pub async fn channels(db: &SqlitePool, viewer: i64, admin: bool) -> Result<Vec<Channel>> {
+    let rows = sqlx::query(
+        "SELECT c.id, c.name, c.kind, c.position, COALESCE(MAX(m.id), 0) AS last_id
+         FROM channels c LEFT JOIN messages m
+             ON m.channel_id = c.id AND (m.hidden = 0 OR m.author_id = ? OR ?)
+         GROUP BY c.id ORDER BY c.position, c.id",
+    )
+    .bind(viewer)
+    .bind(admin)
+    .fetch_all(db)
+    .await?;
+    Ok(rows
+        .iter()
+        .map(|r| Channel {
+            id: r.get("id"),
+            name: r.get("name"),
+            kind: if r.get::<String, _>("kind") == "voice" { ChannelKind::Voice } else { ChannelKind::Text },
+            position: r.get("position"),
+            last_message_id: r.get("last_id"),
+        })
+        .collect())
+}
+
+pub async fn channel_kind(db: &SqlitePool, id: i64) -> Result<Option<ChannelKind>> {
+    let row = sqlx::query("SELECT kind FROM channels WHERE id = ?").bind(id).fetch_optional(db).await?;
+    Ok(row.map(|r| if r.get::<String, _>("kind") == "voice" { ChannelKind::Voice } else { ChannelKind::Text }))
+}
+
+// ---------- Mensagens ----------
+
+const MSG_COLS: &str = "id, channel_id, author_id, content, created_at, edited_at, hidden";
+
+fn msg_from_row(r: &SqliteRow) -> Message {
+    Message {
+        id: r.get("id"),
+        channel_id: r.get("channel_id"),
+        author_id: r.get("author_id"),
+        content: r.get("content"),
+        created_at: r.get("created_at"),
+        edited_at: r.get("edited_at"),
+        hidden: r.get::<i64, _>("hidden") != 0,
+    }
+}
+
+pub async fn insert_message(
+    db: &SqlitePool,
+    channel_id: i64,
+    author_id: i64,
+    content: &str,
+    hidden: bool,
+) -> Result<Message> {
+    let now = now_ms();
+    let id =
+        sqlx::query("INSERT INTO messages (channel_id, author_id, content, created_at, hidden) VALUES (?, ?, ?, ?, ?)")
+            .bind(channel_id)
+            .bind(author_id)
+            .bind(content)
+            .bind(now)
+            .bind(hidden)
+            .execute(db)
+            .await?
+            .last_insert_rowid();
+    Ok(Message {
+        id,
+        channel_id,
+        author_id,
+        content: Some(content.to_string()),
+        created_at: now,
+        edited_at: None,
+        hidden,
+    })
+}
+
+pub async fn message(db: &SqlitePool, id: i64) -> Result<Option<Message>> {
+    let row = sqlx::query(&format!("SELECT {MSG_COLS} FROM messages WHERE id = ?")).bind(id).fetch_optional(db).await?;
+    Ok(row.as_ref().map(msg_from_row))
+}
+
+pub async fn edit_message(db: &SqlitePool, id: i64, content: &str) -> Result<Option<Message>> {
+    sqlx::query("UPDATE messages SET content = ?, edited_at = ? WHERE id = ? AND deleted_at IS NULL")
+        .bind(content)
+        .bind(now_ms())
+        .bind(id)
+        .execute(db)
+        .await?;
+    message(db, id).await
+}
+
+/// Apaga o texto de verdade; a linha fica para os clientes limparem o cache.
+pub async fn delete_message(db: &SqlitePool, id: i64) -> Result<()> {
+    sqlx::query("UPDATE messages SET content = NULL, deleted_at = ? WHERE id = ? AND deleted_at IS NULL")
+        .bind(now_ms())
+        .bind(id)
+        .execute(db)
+        .await?;
+    Ok(())
+}
+
+/// Página de histórico, em ordem cronológica. Retorna `(mensagens, tem_mais_antigas)`.
+/// Só as mensagens que `viewer` pode ver: as normais, as dele e, se for admin, as ocultas.
+pub async fn history(
+    db: &SqlitePool,
+    channel_id: i64,
+    before: Option<i64>,
+    limit: u32,
+    viewer: i64,
+    admin: bool,
+) -> Result<(Vec<Message>, bool)> {
+    let rows = sqlx::query(&format!(
+        "SELECT {MSG_COLS} FROM messages
+         WHERE channel_id = ? AND id < ? AND (hidden = 0 OR author_id = ? OR ?)
+         ORDER BY id DESC LIMIT ?"
+    ))
+    .bind(channel_id)
+    .bind(before.unwrap_or(i64::MAX))
+    .bind(viewer)
+    .bind(admin)
+    .bind(limit as i64 + 1)
+    .fetch_all(db)
+    .await?;
+    let has_more = rows.len() > limit as usize;
+    let mut msgs: Vec<Message> = rows.iter().take(limit as usize).map(msg_from_row).collect();
+    msgs.reverse();
+    Ok((msgs, has_more))
+}
+
+// ---------- Leitura ----------
+
+pub async fn mark_read(db: &SqlitePool, user_id: i64, channel_id: i64, message_id: i64) -> Result<()> {
+    sqlx::query(
+        "INSERT INTO read_states (user_id, channel_id, last_read_message_id) VALUES (?, ?, ?)
+         ON CONFLICT (user_id, channel_id) DO UPDATE SET last_read_message_id = MAX(last_read_message_id, excluded.last_read_message_id)",
+    )
+    .bind(user_id)
+    .bind(channel_id)
+    .bind(message_id)
+    .execute(db)
+    .await?;
+    Ok(())
+}
+
+pub async fn read_states(db: &SqlitePool, user_id: i64) -> Result<Vec<ReadState>> {
+    let rows = sqlx::query("SELECT channel_id, last_read_message_id FROM read_states WHERE user_id = ?")
+        .bind(user_id)
+        .fetch_all(db)
+        .await?;
+    Ok(rows
+        .iter()
+        .map(|r| ReadState { channel_id: r.get("channel_id"), last_read_message_id: r.get("last_read_message_id") })
+        .collect())
+}

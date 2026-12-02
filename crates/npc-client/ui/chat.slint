@@ -1,0 +1,267 @@
+import { ListView } from "std-widgets.slint";
+import { Theme } from "theme.slint";
+import { AppState } from "state.slint";
+import { Avatar, Icon, IconButton, Field, Button } from "components.slint";
+
+// Área central: mensagens do canal + campo "chat"
+export component ChatView inherits Rectangle {
+    background: Theme.surface;
+
+    // Enviar, ou salvar a edição
+    function submit() {
+        if input.text == "" { return; }
+        if AppState.editing-id >= 0 {
+            AppState.edit-message(AppState.editing-id, input.text);
+            AppState.editing-id = -1;
+        } else {
+            AppState.send-message(input.text);
+        }
+        input.text = "";
+    }
+
+    VerticalLayout {
+        // Cabeçalho do canal
+        Rectangle {
+            height: 52px;
+            border-width: 0;
+            HorizontalLayout {
+                padding-left: 20px;
+                padding-right: 20px;
+                spacing: 8px;
+                Icon { y: (parent.height - self.height) / 2; source: @image-url("icons/hash.svg"); tint: Theme.text-faint; }
+                Text {
+                    text: AppState.channel-name;
+                    font-size: 16px;
+                    font-weight: 700;
+                    color: Theme.text;
+                    vertical-alignment: center;
+                    horizontal-stretch: 1;
+                }
+            }
+            Rectangle { y: parent.height - 1px; height: 1px; background: Theme.border.with-alpha(0.5); }
+        }
+
+        // Aviso de conexão
+        if AppState.server-status != "online": Rectangle {
+            height: 34px;
+            background: (AppState.server-status == "connecting" ? Theme.warning : Theme.danger).with-alpha(0.18);
+            Text {
+                text: AppState.server-status == "connecting" ? "Conectando ao host..."
+                    : AppState.server-status == "offline" ? "Sem conexão com o host. Tentando de novo... (" + AppState.server-status-detail + ")"
+                    : AppState.server-status-detail;
+                color: AppState.server-status == "connecting" ? Theme.warning : Theme.danger;
+                font-size: 13px;
+                overflow: elide;
+            }
+        }
+
+        // Carregar mais antigas
+        if AppState.has-more: HorizontalLayout {
+            alignment: center;
+            padding-top: 8px;
+            Button {
+                text: "Carregar mensagens anteriores";
+                clicked => { AppState.load-older(); }
+            }
+        }
+
+        if AppState.messages.length == 0 && AppState.server-status == "online": Text {
+            vertical-stretch: 1;
+            text: "Nenhuma mensagem em #" + AppState.channel-name + " ainda. Diga oi! 👋";
+            color: Theme.text-faint;
+            horizontal-alignment: center;
+            vertical-alignment: center;
+        }
+
+        // Mensagens
+        list := ListView {
+            visible: AppState.messages.length > 0;
+            vertical-stretch: 1;
+            // Sempre rolar para a mensagem mais nova
+            changed content-height => { self.content-y = min(0px, self.visible-height - self.content-height); }
+
+            for m in AppState.messages: msg-area := TouchArea {
+                height: row.preferred-height;
+                row := HorizontalLayout {
+                    padding-left: 20px;
+                    padding-right: 20px;
+                    padding-top: m.grouped ? 2px : 14px;
+                    padding-bottom: 2px;
+                    spacing: 10px;
+                    alignment: m.mine ? end : start;
+
+                    if !m.mine: Rectangle {
+                        width: 36px;
+                        if !m.grouped: Avatar { y: 0; initials: m.initials; tint: m.color; size: 36px; }
+                    }
+
+                    col := VerticalLayout {
+                        spacing: 4px;
+                        max-width: list.width * 0.68;
+                        if !m.grouped: HorizontalLayout {
+                            alignment: m.mine ? end : start;
+                            spacing: 8px;
+                            if !m.mine: Text { text: m.author; font-weight: 700; color: Theme.dark ? m.color.brighter(0.25) : m.color.darker(0.45); }
+                            Text { text: m.time + (m.edited ? " · editada" : ""); font-size: Theme.font-small; color: Theme.text-faint; vertical-alignment: bottom; }
+                            if m.hidden: Text { text: "silenciado · só admins veem"; font-size: Theme.font-small; color: Theme.warning; vertical-alignment: bottom; }
+                        }
+                        HorizontalLayout {
+                            alignment: m.mine ? end : start;
+                            Rectangle {
+                                border-radius: 12px;
+                                background: m.mine ? Theme.bubble-mine : Theme.bubble-other;
+                                HorizontalLayout {
+                                    padding-left: 12px;
+                                    padding-right: 12px;
+                                    padding-top: 8px;
+                                    padding-bottom: 8px;
+                                    Text {
+                                        text: m.text;
+                                        wrap: word-wrap;
+                                        color: m.mine ? Theme.bubble-mine-text : Theme.text;
+                                        font-size: Theme.font-base;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                // Ações ao passar o mouse (editar / apagar)
+                if msg-area.has-hover && (m.can-edit || m.can-delete) && AppState.server-status == "online": Rectangle {
+                    // Ao lado do balão: à esquerda nas minhas, à direita nas dos outros
+                    x: m.mine ? col.x - self.width - 6px : col.x + col.width + 6px;
+                    y: parent.height - self.height - 4px;
+                    height: 30px;
+                    width: actions.preferred-width;
+                    border-radius: 8px;
+                    background: Theme.panel;
+                    border-width: 1px;
+                    border-color: Theme.border;
+                    actions := HorizontalLayout {
+                        padding: 3px;
+                        spacing: 2px;
+                        if m.can-edit: IconButton {
+                            size: 24px;
+                            icon: @image-url("icons/pencil.svg");
+                            tooltip: "Editar";
+                            clicked => {
+                                AppState.editing-id = m.id;
+                                input.text = m.text;
+                                input.focus-input();
+                            }
+                        }
+                        if m.can-delete: IconButton {
+                            size: 24px;
+                            icon: @image-url("icons/trash.svg");
+                            tooltip: "Apagar";
+                            clicked => {
+                                AppState.pending-delete = m.id;
+                                AppState.dialog = "delete-message";
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        // Editando uma mensagem
+        if AppState.editing-id >= 0: Rectangle {
+            height: 32px;
+            background: Theme.accent.with-alpha(0.12);
+            HorizontalLayout {
+                padding-left: 20px;
+                padding-right: 16px;
+                spacing: 8px;
+                Icon { y: (parent.height - self.height) / 2; source: @image-url("icons/pencil.svg"); width: 14px; height: 14px; tint: Theme.accent; }
+                Text {
+                    text: "Editando mensagem · Enter para salvar";
+                    color: Theme.accent;
+                    font-size: 13px;
+                    vertical-alignment: center;
+                    horizontal-stretch: 1;
+                }
+                Text {
+                    text: "Cancelar";
+                    color: cancel-ta.has-hover ? Theme.text : Theme.text-muted;
+                    font-size: 13px;
+                    vertical-alignment: center;
+                    cancel-ta := TouchArea {
+                        mouse-cursor: pointer;
+                        clicked => { AppState.editing-id = -1; input.text = ""; }
+                    }
+                }
+            }
+        }
+
+        // Campo "chat"
+        HorizontalLayout {
+            padding: 16px;
+            padding-top: 8px;
+            spacing: 10px;
+            input := Field {
+                height: 46px;
+                placeholder: AppState.editing-id >= 0 ? "Texto da mensagem" : "Conversar em #" + AppState.channel-name;
+                accepted(t) => { root.submit(); }
+            }
+            IconButton {
+                y: (parent.height - self.height) / 2;
+                size: 46px;
+                icon: @image-url("icons/send.svg");
+                tooltip: "Enviar";
+                clicked => {
+                    root.submit();
+                    input.focus-input();
+                }
+            }
+        }
+    }
+}
+
+// Tela inicial (nenhum servidor aberto)
+export component HomeView inherits Rectangle {
+    background: Theme.surface;
+    VerticalLayout {
+        alignment: center;
+        spacing: 12px;
+        HorizontalLayout {
+            alignment: center;
+            Image {
+                width: 96px;
+                height: 96px;
+                source: @image-url("brand/logo-mark.png");
+                colorize: Theme.accent;
+                image-rendering: smooth;
+            }
+        }
+        Text {
+            text: "Bem-vindo ao NPC, " + AppState.my-name + "!";
+            horizontal-alignment: center;
+            font-size: Theme.font-title;
+            font-weight: 700;
+            color: Theme.text;
+        }
+        Text {
+            text: "Escolha um servidor ao lado, crie o seu ou entre com um convite.";
+            horizontal-alignment: center;
+            color: Theme.text-muted;
+        }
+        Rectangle { height: 8px; }
+        HorizontalLayout {
+            alignment: center;
+            spacing: 12px;
+            Button {
+                text: "Criar servidor";
+                icon: @image-url("icons/plus.svg");
+                has-icon: true;
+                primary: true;
+                clicked => { AppState.dialog = "create"; }
+            }
+            Button {
+                text: "Entrar com convite";
+                icon: @image-url("icons/link.svg");
+                has-icon: true;
+                clicked => { AppState.dialog = "join"; }
+            }
+        }
+    }
+}

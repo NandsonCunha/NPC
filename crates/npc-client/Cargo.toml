@@ -1,0 +1,32 @@
+[package]
+name = "npc-client"
+description = "NPC: aplicativo desktop (interface em Slint)"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+authors.workspace = true
+publish.workspace = true
+
+[dependencies]
+npc-common = { workspace = true }
+# Host embutido: "Criar servidor" roda o servidor dentro do próprio app
+npc-host = { path = "../npc-host" }
+anyhow = { workspace = true }
+dirs = { workspace = true }
+chrono = { workspace = true }
+slint = { workspace = true }
+tokio = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+postcard = { workspace = true }
+hex = { workspace = true }
+getrandom = { workspace = true }
+cpal = { workspace = true }
+opus = { workspace = true }
+bytes = { workspace = true }
+
+[build-dependencies]
+slint-build = { workspace = true }
+
+[dev-dependencies]
+tempfile = { workspace = true }

@@ -1,0 +1,77 @@
+[workspace]
+resolver = "3"
+members = ["crates/*"]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.92"
+authors = ["Contribuidores do NPC"]
+publish = false
+
+# Versões centralizadas: os crates usam `dep = { workspace = true }`.
+[workspace.dependencies]
+npc-common = { path = "crates/npc-common" }
+
+# Base
+anyhow = "1"
+thiserror = "2"
+serde = { version = "1", features = ["derive"] }
+postcard = { version = "1", features = ["use-std"] }
+serde_json = "1"
+hex = "0.4"
+dirs = "6"
+zeroize = "1"
+getrandom = { version = "0.2", features = ["std"] }
+chrono = { version = "0.4", default-features = false, features = ["clock"] }
+
+# Criptografia
+ed25519-dalek = "2.1"
+sha2 = "0.10"
+argon2 = "0.5"
+
+# Rede
+quinn = { version = "0.11", default-features = false, features = ["runtime-tokio", "rustls-ring", "log"] }
+rustls = { version = "0.23", default-features = false, features = ["ring", "std", "logging"] }
+rcgen = { version = "0.13", default-features = false, features = ["crypto", "ring"] }
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "sync", "time", "io-util", "signal"] }
+if-addrs = "0.13"
+# Abrir a porta no roteador (UPnP). Versão síncrona: leve, roda numa thread à parte.
+igd-next = "0.18"
+# Voz: captura/reprodução de áudio e codec Opus (libopus do sistema, via pkg-config)
+cpal = "0.18"
+opus = "0.4"
+bytes = "1"
+
+# Host
+sqlx = { version = "0.8", default-features = false, features = ["runtime-tokio", "sqlite", "migrate", "macros"] }
+clap = { version = "4", features = ["derive"] }
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+
+# Interface (1.19+ exige Rust 1.95; ficamos na 1.18 até atualizar o toolchain)
+slint = "~1.18"
+slint-build = "~1.18"
+
+# Testes
+tempfile = "3"
+
+# Dev: menos informação de depuração (o target/ ocupa bem menos);
+# os erros continuam mostrando arquivo e linha.
+[profile.dev]
+debug = "line-tables-only"
+
+[profile.dev.package."*"]
+debug = false
+
+# Criptografia sempre otimizada: o Argon2 sem otimização leva segundos por login.
+[profile.dev.package.argon2]
+opt-level = 3
+
+[profile.dev.package.blake2]
+opt-level = 3
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+strip = true

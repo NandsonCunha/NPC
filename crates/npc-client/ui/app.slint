@@ -1,0 +1,376 @@
+import { Theme } from "theme.slint";
+import { AppState } from "state.slint";
+import { Avatar, IconButton, Button, Field, Icon, Segmented } from "components.slint";
+import { Sidebar } from "sidebar.slint";
+import { ChatView, HomeView } from "chat.slint";
+import { RightPanel } from "right-panel.slint";
+import { ProfilePage } from "profile.slint";
+import { LoginPage } from "login.slint";
+
+export { AppState, Theme }
+export { ServerItem, ChannelItem, MessageItem, MemberItem, VoiceParticipant, BanItem } from "components.slint";
+
+component TopBar inherits Rectangle {
+    background: Theme.topbar;
+    HorizontalLayout {
+        padding-left: 24px;
+        padding-right: 20px;
+        spacing: 12px;
+        Image {
+            y: (parent.height - self.height) / 2;
+            height: 42px;
+            width: self.height * 436 / 163;   // proporção da logo
+            source: @image-url("brand/logo-full.png");
+            colorize: Theme.accent;
+            image-rendering: smooth;
+        }
+        Rectangle { horizontal-stretch: 1; }
+        IconButton {
+            y: (parent.height - self.height) / 2;
+            size: 36px;
+            icon: Theme.dark ? @image-url("icons/sun.svg") : @image-url("icons/moon.svg");
+            tooltip: Theme.dark ? "Tema claro" : "Tema escuro";
+            clicked => { Theme.mode = Theme.dark ? 2 : 1; }
+        }
+        Rectangle {
+            y: (parent.height - self.height) / 2;
+            width: 42px;
+            height: 42px;
+            border-radius: 21px;
+            background: AppState.page == "profile" ? Theme.accent.with-alpha(0.35) : (ta.has-hover ? Theme.hover : transparent);
+            ta := TouchArea {
+                mouse-cursor: pointer;
+                clicked => { AppState.open-profile(); }
+            }
+            Avatar {
+                initials: AppState.my-initials;
+                tint: AppState.my-color;
+                size: 36px;
+                status: AppState.my-status;
+            }
+        }
+    }
+}
+
+component Dialog inherits Rectangle {
+    background: Theme.overlay;
+    TouchArea { }   // bloqueia cliques no fundo
+
+    // Largura fixa primeiro; a altura vem do conteúdo (assim os textos que quebram linha medem certo)
+    card := Rectangle {
+        width: min(440px, root.width - 40px);
+        height: min(content.preferred-height, root.height - 40px);
+        x: (root.width - self.width) / 2;
+        y: (root.height - self.height) / 2;
+        border-radius: 14px;
+        background: Theme.panel;
+        drop-shadow-blur: 24px;
+        drop-shadow-color: #00000060;
+
+        content := VerticalLayout {
+            padding: 24px;
+            spacing: 12px;
+
+            if AppState.dialog == "create": VerticalLayout {
+                spacing: 12px;
+                Text { text: "Criar servidor"; font-size: Theme.font-large; font-weight: 700; color: Theme.text; }
+                Text {
+                    text: "O servidor roda no seu computador. Ele fica online enquanto o NPC estiver aberto.";
+                    color: Theme.text-muted;
+                    wrap: word-wrap;
+                    height: self.preferred-height;
+                }
+                name := Field {
+                    placeholder: "Nome do servidor";
+                    accepted => { if self.text != "" && !AppState.join-busy { AppState.create-server(name.text, desc.text); } }
+                }
+                desc := Field { placeholder: "Descrição (opcional)"; }
+                if AppState.join-error != "": Text {
+                    text: AppState.join-error;
+                    color: Theme.danger;
+                    wrap: word-wrap;
+                    height: self.preferred-height;
+                }
+                HorizontalLayout {
+                    alignment: end;
+                    spacing: 10px;
+                    Button { text: "Cancelar"; clicked => { AppState.dialog = ""; AppState.join-error = ""; } }
+                    Button {
+                        text: AppState.join-busy ? "Criando..." : "Criar";
+                        primary: true;
+                        enabled: name.text != "" && !AppState.join-busy;
+                        clicked => { AppState.create-server(name.text, desc.text); }
+                    }
+                }
+            }
+
+            if AppState.dialog == "invite": VerticalLayout {
+                spacing: 12px;
+                Text { text: "Convidar pessoas"; font-size: Theme.font-large; font-weight: 700; color: Theme.text; }
+                Text {
+                    text: "Mande este convite para seus amigos. Quem tiver o convite consegue entrar no servidor.";
+                    color: Theme.text-muted;
+                    wrap: word-wrap;
+                    height: self.preferred-height;
+                }
+                Text { text: "Expira em"; color: Theme.text-muted; font-size: Theme.font-small; }
+                Segmented {
+                    options: ["1 dia", "7 dias", "Nunca"];
+                    current <=> AppState.invite-expiry;
+                    changed => { AppState.invite-text = ""; AppState.create-invite(); }
+                }
+                if AppState.invite-routes.length > 1: Text { text: "Endereço"; color: Theme.text-muted; font-size: Theme.font-small; }
+                if AppState.invite-routes.length > 1: Segmented {
+                    options: AppState.invite-routes;
+                    current <=> AppState.invite-route;
+                    changed => { AppState.invite-route-changed(); }
+                }
+                HorizontalLayout {
+                    spacing: 10px;
+                    code := Field {
+                        read-only: true;
+                        text: AppState.invite-text;
+                        placeholder: AppState.invite-busy ? "Gerando convite..." : "";
+                        font-family: "monospace";
+                    }
+                    Button {
+                        text: "Copiar";
+                        primary: true;
+                        enabled: AppState.invite-text != "";
+                        clicked => {
+                            code.copy-all();
+                            AppState.toast = "Convite copiado!";
+                        }
+                    }
+                }
+                if AppState.invite-hint != "": Text {
+                    text: AppState.invite-hint;
+                    color: Theme.text-faint;
+                    font-size: Theme.font-small;
+                    wrap: word-wrap;
+                    height: self.preferred-height;
+                }
+                if AppState.invite-upnp != "": Text {
+                    text: AppState.invite-upnp;
+                    color: Theme.text-faint;
+                    font-size: Theme.font-small;
+                    wrap: word-wrap;
+                    height: self.preferred-height;
+                }
+                HorizontalLayout {
+                    alignment: end;
+                    Button { text: "Fechar"; clicked => { AppState.dialog = ""; } }
+                }
+            }
+
+            if AppState.dialog == "delete-message": VerticalLayout {
+                spacing: 12px;
+                Text { text: "Apagar mensagem?"; font-size: Theme.font-large; font-weight: 700; color: Theme.text; }
+                Text {
+                    text: "A mensagem some para todos do servidor. Isso não pode ser desfeito.";
+                    color: Theme.text-muted;
+                    wrap: word-wrap;
+                    height: self.preferred-height;
+                }
+                HorizontalLayout {
+                    alignment: end;
+                    spacing: 10px;
+                    Button { text: "Cancelar"; clicked => { AppState.dialog = ""; AppState.pending-delete = -1; } }
+                    Button {
+                        text: "Apagar";
+                        danger: true;
+                        clicked => {
+                            AppState.delete-message(AppState.pending-delete);
+                            AppState.pending-delete = -1;
+                            AppState.dialog = "";
+                        }
+                    }
+                }
+            }
+
+            if AppState.dialog == "kick-member": VerticalLayout {
+                spacing: 12px;
+                Text { text: "Expulsar " + AppState.pending-member-name + "?"; font-size: Theme.font-large; font-weight: 700; color: Theme.text; wrap: word-wrap;
+                    height: self.preferred-height; }
+                Text {
+                    text: "A pessoa sai do servidor agora. Ela só consegue voltar com um convite novo. As mensagens dela continuam.";
+                    color: Theme.text-muted;
+                    wrap: word-wrap;
+                    height: self.preferred-height;
+                }
+                HorizontalLayout {
+                    alignment: end;
+                    spacing: 10px;
+                    Button { text: "Cancelar"; clicked => { AppState.dialog = ""; } }
+                    Button {
+                        text: "Expulsar";
+                        danger: true;
+                        clicked => { AppState.kick-member(AppState.pending-member); AppState.dialog = ""; }
+                    }
+                }
+            }
+
+            if AppState.dialog == "ban-member": VerticalLayout {
+                spacing: 12px;
+                Text { text: "Banir " + AppState.pending-member-name + "?"; font-size: Theme.font-large; font-weight: 700; color: Theme.text; wrap: word-wrap;
+                    height: self.preferred-height; }
+                Text {
+                    text: "A pessoa sai do servidor e não consegue voltar, nem com convite. Você pode desbanir depois em \"Banidos\".";
+                    color: Theme.text-muted;
+                    wrap: word-wrap;
+                    height: self.preferred-height;
+                }
+                reason := Field { placeholder: "Motivo (opcional)"; }
+                HorizontalLayout {
+                    alignment: end;
+                    spacing: 10px;
+                    Button { text: "Cancelar"; clicked => { AppState.dialog = ""; } }
+                    Button {
+                        text: "Banir";
+                        danger: true;
+                        clicked => { AppState.ban-member(AppState.pending-member, reason.text); AppState.dialog = ""; }
+                    }
+                }
+            }
+
+            if AppState.dialog == "bans": VerticalLayout {
+                spacing: 12px;
+                Text { text: "Banidos"; font-size: Theme.font-large; font-weight: 700; color: Theme.text; }
+                if AppState.bans-loading: Text { text: "Carregando..."; color: Theme.text-muted; }
+                if !AppState.bans-loading && AppState.bans.length == 0: Text {
+                    text: "Ninguém banido neste servidor.";
+                    color: Theme.text-muted;
+                }
+                for b in AppState.bans: HorizontalLayout {
+                    spacing: 10px;
+                    VerticalLayout {
+                        alignment: center;
+                        horizontal-stretch: 1;
+                        Text { text: b.name; color: Theme.text; font-weight: 600; overflow: elide; }
+                        Text {
+                            text: b.date + (b.reason != "" ? " · " + b.reason : "");
+                            color: Theme.text-faint;
+                            font-size: Theme.font-small;
+                            overflow: elide;
+                        }
+                    }
+                    Button { text: "Desbanir"; clicked => { AppState.unban(b.key); } }
+                }
+                HorizontalLayout {
+                    alignment: end;
+                    Button { text: "Fechar"; clicked => { AppState.dialog = ""; } }
+                }
+            }
+
+            if AppState.dialog == "delete-server": VerticalLayout {
+                spacing: 12px;
+                Text { text: "Apagar o servidor?"; font-size: Theme.font-large; font-weight: 700; color: Theme.text; }
+                Text {
+                    text: "O servidor é desligado e todas as mensagens, canais e convites são apagados deste computador. Ninguém mais consegue entrar. Isso não pode ser desfeito.";
+                    color: Theme.text-muted;
+                    wrap: word-wrap;
+                    height: self.preferred-height;
+                }
+                HorizontalLayout {
+                    alignment: end;
+                    spacing: 10px;
+                    Button { text: "Cancelar"; clicked => { AppState.dialog = ""; } }
+                    Button { text: "Apagar servidor"; danger: true; clicked => { AppState.delete-server(); } }
+                }
+            }
+
+            if AppState.dialog == "logout": VerticalLayout {
+                spacing: 12px;
+                Text { text: "Sair desta conta?"; font-size: Theme.font-large; font-weight: 700; color: Theme.text; }
+                Text {
+                    text: "A chave deste computador será apagada. Para voltar, entre com o mesmo usuário e senha (@" + AppState.my-username + ").";
+                    color: Theme.text-muted;
+                    wrap: word-wrap;
+                    height: self.preferred-height;
+                }
+                HorizontalLayout {
+                    alignment: end;
+                    spacing: 10px;
+                    Button { text: "Cancelar"; clicked => { AppState.dialog = ""; } }
+                    Button { text: "Sair da conta"; danger: true; clicked => { AppState.logout(); } }
+                }
+            }
+
+            if AppState.dialog == "join": VerticalLayout {
+                spacing: 12px;
+                Text { text: "Entrar com convite"; font-size: Theme.font-large; font-weight: 700; color: Theme.text; }
+                Text {
+                    text: "Cole o convite que seu amigo te mandou.";
+                    color: Theme.text-muted;
+                    wrap: word-wrap;
+                    height: self.preferred-height;
+                }
+                invite := Field {
+                    placeholder: "npc://100.94.226.114:7777/abc123#a1b2c3…";
+                    accepted => { if self.text != "" && !AppState.join-busy { AppState.join-invite(self.text); } }
+                }
+                if AppState.join-error != "": Text {
+                    text: AppState.join-error;
+                    color: Theme.danger;
+                    wrap: word-wrap;
+                    height: self.preferred-height;
+                }
+                HorizontalLayout {
+                    alignment: end;
+                    spacing: 10px;
+                    Button { text: "Cancelar"; clicked => { AppState.dialog = ""; AppState.join-error = ""; } }
+                    Button {
+                        text: AppState.join-busy ? "Conectando..." : "Entrar";
+                        primary: true;
+                        enabled: invite.text != "" && !AppState.join-busy;
+                        clicked => { AppState.join-invite(invite.text); }
+                    }
+                }
+            }
+        }
+    }
+}
+
+export component AppWindow inherits Window {
+    title: "NPC";
+    icon: @image-url("brand/app-icon.png");
+    preferred-width: 1280px;
+    preferred-height: 800px;
+    min-width: 960px;
+    min-height: 600px;
+    background: Theme.surface;
+
+    if !AppState.logged-in: LoginPage { }
+
+    if AppState.logged-in: VerticalLayout {
+        TopBar { height: 60px; }
+        HorizontalLayout {
+            vertical-stretch: 1;
+            Sidebar { width: 260px; }
+            if AppState.page == "profile": ProfilePage { horizontal-stretch: 1; }
+            if AppState.page != "profile" && AppState.current-server < 0: HomeView { horizontal-stretch: 1; }
+            if AppState.page != "profile" && AppState.current-server >= 0: ChatView { horizontal-stretch: 1; }
+            if AppState.page != "profile" && AppState.current-server >= 0: RightPanel { width: 340px; }
+        }
+    }
+
+    if AppState.dialog != "": Dialog { }
+
+    // Aviso temporário (toast)
+    if AppState.toast != "": Rectangle {
+        y: root.height - self.height - 24px;
+        x: (root.width - self.width) / 2;
+        height: 40px;
+        width: toast-text.preferred-width + 32px;
+        border-radius: 20px;
+        background: Theme.topbar;
+        border-width: 1px;
+        border-color: Theme.border;
+        toast-text := Text { text: AppState.toast; color: Theme.text; }
+    }
+    Timer {
+        interval: AppState.toast.character-count > 60 ? 7000ms : 2500ms;   // aviso longo fica mais tempo
+        running: AppState.toast != "";
+        triggered => { AppState.toast = ""; }
+    }
+}
