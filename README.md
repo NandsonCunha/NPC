@@ -70,7 +70,13 @@ NPC/
 
 ### Windows
 
-**Só para usar:** baixe o `.exe` pronto. No GitHub, abra **Actions → Windows**, clique na execução mais recente (✅) e baixe **NPC-windows** em *Artifacts*. Descompacte e abra o `NPC.exe`. O GitHub compila sozinho a cada envio para `main` ou `dev`.
+**Só para usar:** baixe o `.exe` pronto. No GitHub, abra **Actions → Build**, clique na execução mais recente (✅) e baixe **NPC-windows** em *Artifacts*. Descompacte e abra o `NPC.exe`. O GitHub compila sozinho a cada envio para `main` ou `dev`.
+
+No **Linux**, baixe **NPC-linux** no mesmo lugar e rode:
+
+```bash
+unzip NPC-linux.zip && tar xzf NPC-linux-x86_64.tar.gz && ./NPC/npc
+```
 
 **Para compilar no Windows**, instale, nesta ordem (o padrão de cada instalador serve):
 

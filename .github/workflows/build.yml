@@ -1,0 +1,104 @@
+# Compila o NPC para Windows e Linux a cada envio.
+# Os executáveis ficam em Actions → (execução) → Artifacts.
+name: Build
+
+on:
+  push:
+    branches: [main, dev]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  windows:
+    runs-on: windows-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      # Reaproveita a compilação das dependências entre execuções (bem mais rápido)
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Compilar
+        run: cargo build --release -p npc-client -p npc-host
+
+      - name: Separar os arquivos
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force dist | Out-Null
+          Copy-Item target/release/npc-client.exe dist/NPC.exe
+          Copy-Item target/release/npc-host.exe dist/npc-host.exe
+          @"
+          NPC - Node Private Chat (Windows)
+
+          Abra o NPC.exe.
+          - Se o Windows mostrar "O Windows protegeu o computador": clique em
+            "Mais informações" e depois em "Executar assim mesmo" (o app não é assinado).
+          - Quando o Firewall perguntar, permita em "Redes privadas".
+          - Seus dados ficam em %APPDATA%\npc
+
+          npc-host.exe é o servidor pelo terminal (opcional; o app já cria servidores).
+
+          Versão: $env:GITHUB_SHA
+          "@ | Set-Content dist/LEIA-ME.txt -Encoding utf8
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: NPC-windows
+          path: dist/
+          retention-days: 14
+
+      # Depois do .exe pronto: confere que tudo também funciona no Windows
+      - name: Testes
+        run: cargo test --workspace
+
+  linux:
+    # Ubuntu mais antigo = glibc mais antiga = roda em quase qualquer Linux atual
+    runs-on: ubuntu-22.04
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Bibliotecas do sistema
+        run: sudo apt-get update && sudo apt-get install -y libfontconfig1-dev libfreetype-dev libasound2-dev libxkbcommon-dev cmake pkg-config
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Compilar
+        run: cargo build --release -p npc-client -p npc-host
+
+      # .tar.gz para não perder a permissão de executar (o zip do GitHub perde)
+      - name: Empacotar
+        run: |
+          mkdir -p dist/NPC
+          cp target/release/npc-client dist/NPC/npc
+          cp target/release/npc-host dist/NPC/npc-host
+          cp crates/npc-client/ui/brand/app-icon.png dist/NPC/npc.png
+          cat > dist/NPC/LEIA-ME.txt <<TXT
+          NPC - Node Private Chat (Linux)
+
+          Abra com:  ./npc
+          Precisa de: fontconfig, freetype e ALSA (ou PipeWire/PulseAudio com a camada ALSA),
+          que já vêm em praticamente toda distribuição com desktop.
+          Seus dados ficam em ~/.local/share/npc
+
+          npc-host é o servidor pelo terminal (opcional; o app já cria servidores).
+
+          Versão: $GITHUB_SHA
+          TXT
+          sed -i 's/^          //' dist/NPC/LEIA-ME.txt
+          tar -C dist -czf NPC-linux-x86_64.tar.gz NPC
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: NPC-linux
+          path: NPC-linux-x86_64.tar.gz
+          retention-days: 14
+
+      - name: Testes
+        run: cargo test --workspace
