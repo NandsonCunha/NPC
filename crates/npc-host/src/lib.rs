@@ -6,6 +6,7 @@
 //! - `host.key`  → chave privada do certificado (permissão 600)
 
 pub mod db;
+pub mod firewall;
 pub mod server;
 pub mod upnp;
 
@@ -81,6 +82,7 @@ pub struct Running {
     pub fingerprint: [u8; 32],
     task: tokio::task::JoinHandle<()>,
     upnp: Option<upnp::Upnp>,
+    firewall: Option<Arc<std::sync::Mutex<firewall::FirewallStatus>>>,
 }
 
 impl Running {
@@ -97,6 +99,17 @@ impl Running {
             .as_ref()
             .map(|u| u.status.clone())
             .unwrap_or_else(|| Arc::new(std::sync::Mutex::new(upnp::UpnpStatus::Off)))
+    }
+
+    /// Libera a porta no firewall do próprio PC (Linux; pode abrir a janela de senha).
+    pub fn enable_firewall(&mut self) {
+        if self.firewall.is_none() {
+            self.firewall = Some(firewall::open_in_background(self.local_addr.port()));
+        }
+    }
+
+    pub fn firewall_status(&self) -> firewall::FirewallStatus {
+        self.firewall.as_ref().map(|f| f.lock().unwrap().clone()).unwrap_or(firewall::FirewallStatus::Ok)
     }
 
     pub fn upnp_status(&self) -> upnp::UpnpStatus {
@@ -124,7 +137,7 @@ pub async fn start(dir: &Path, bind: SocketAddr) -> Result<Running> {
     let local_addr = endpoint.local_addr()?;
     let hub = Hub::new(pool, fingerprint, owner);
     let task = tokio::spawn(server::serve(endpoint.clone(), hub.clone()));
-    Ok(Running { hub, endpoint, local_addr, fingerprint, task, upnp: None })
+    Ok(Running { hub, endpoint, local_addr, fingerprint, task, upnp: None, firewall: None })
 }
 
 /// Endereços deste PC que podem ir num convite, do mais útil para o menos:

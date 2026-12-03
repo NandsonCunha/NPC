@@ -116,6 +116,8 @@ async fn main() -> Result<()> {
             println!("   Gere convites com: npc-host invite");
             println!("   Ctrl+C para desligar.");
             if !no_upnp {
+                // Firewall do PC (pode pedir a senha) e roteador
+                running.enable_firewall();
                 running.enable_upnp();
                 // Mostra o resultado do UPnP quando sair (sem atrasar o host)
                 let status = running.upnp_handle();

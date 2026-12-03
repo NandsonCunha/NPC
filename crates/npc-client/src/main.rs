@@ -209,9 +209,11 @@ impl Ctx {
     }
 }
 
-/// Liga um host embutido e já pede ao roteador para abrir a porta (UPnP, em segundo plano).
+/// Liga um host embutido e já libera a porta: no firewall do PC e no roteador (UPnP),
+/// os dois em segundo plano.
 async fn start_hosting(dir: &std::path::Path, port: u16) -> anyhow::Result<npc_host::Running> {
     let mut r = npc_host::start_on_free_port(dir, port).await?;
+    r.enable_firewall();
     r.enable_upnp();
     Ok(r)
 }
@@ -224,21 +226,21 @@ fn render_invite(app: &AppState, c: &mut Ctx) {
     let s = &c.data.servers[idx];
     let routes = if s.hosted.is_some() {
         let upnp = c.hosts.get(&sid).map(|r| r.upnp_status()).unwrap_or(UpnpStatus::Off);
-        app.set_invite_upnp(
-            match &upnp {
-                UpnpStatus::Open { .. } => "",
-                UpnpStatus::Trying => {
-                    "Tentando abrir a porta no roteador (UPnP)... feche e abra o convite em alguns segundos."
-                }
-                UpnpStatus::BehindCgnat { .. } => {
-                    "Sua operadora usa CGNAT: amigos de outras casas não alcançam este PC direto. Use o Tailscale."
-                }
-                UpnpStatus::Failed(_) | UpnpStatus::Off => {
-                    "O roteador não abriu a porta sozinho (UPnP desligado?). Para amigos de outras casas, use o Tailscale."
-                }
+        let firewall = c.hosts.get(&sid).map(|r| r.firewall_status().text()).unwrap_or_default();
+        let router: &str = match &upnp {
+            UpnpStatus::Open { .. } => "",
+            UpnpStatus::Trying => {
+                "Tentando abrir a porta no roteador (UPnP)... feche e abra o convite em alguns segundos."
             }
-            .into(),
-        );
+            UpnpStatus::BehindCgnat { .. } => {
+                "Sua operadora usa CGNAT: amigos de outras casas não alcançam este PC direto. Use o Tailscale."
+            }
+            UpnpStatus::Failed(_) | UpnpStatus::Off => {
+                "O roteador não abriu a porta sozinho (UPnP desligado?). Para amigos de outras casas, use o Tailscale."
+            }
+        };
+        let text = [firewall.as_str(), router].iter().filter(|t| !t.is_empty()).copied().collect::<Vec<_>>().join("\n");
+        app.set_invite_upnp(text.into());
         npc_host::address_choices(&upnp)
     } else {
         // Servidor de outra pessoa: o convite usa o mesmo endereço que eu uso
