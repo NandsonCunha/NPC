@@ -72,11 +72,11 @@ NPC/
 
 **Só para usar:** baixe o `.exe` pronto. No GitHub, abra **Actions → Build**, clique na execução mais recente (✅) e baixe **NPC-windows** em *Artifacts*. Descompacte e abra o `NPC.exe`. O GitHub compila sozinho a cada envio para `main` ou `dev`.
 
-No **Linux**, baixe **NPC-linux** no mesmo lugar e rode:
+No **Linux**, baixe **NPC-linux-AppImage** no mesmo lugar, descompacte e dê permissão de executar
+(botão direito → Propriedades → Permissões → "É executável", ou `chmod +x NPC-x86_64.AppImage`). Depois é só abrir com dois cliques.
+Se a sua distribuição reclamar de FUSE, use o **NPC-linux-tar** (`tar xzf NPC-linux-x86_64.tar.gz && ./NPC/npc`).
 
-```bash
-unzip NPC-linux.zip && tar xzf NPC-linux-x86_64.tar.gz && ./NPC/npc
-```
+Para gerar o AppImage localmente: `cargo build --release -p npc-client && scripts/appimage.sh` (precisa do `appimagetool`).
 
 **Para compilar no Windows**, instale, nesta ordem (o padrão de cada instalador serve):
 

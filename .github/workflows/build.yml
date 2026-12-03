@@ -94,9 +94,22 @@ jobs:
           sed -i 's/^          //' dist/NPC/LEIA-ME.txt
           tar -C dist -czf NPC-linux-x86_64.tar.gz NPC
 
+      # AppImage: um arquivo só, dois cliques para abrir
+      - name: AppImage
+        run: |
+          curl -sSL -o appimagetool https://github.com/AppImage/appimagetool/releases/download/continuous/appimagetool-x86_64.AppImage
+          chmod +x appimagetool
+          scripts/appimage.sh target/release/npc-client ./appimagetool
+
       - uses: actions/upload-artifact@v4
         with:
-          name: NPC-linux
+          name: NPC-linux-AppImage
+          path: NPC-x86_64.AppImage
+          retention-days: 14
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: NPC-linux-tar
           path: NPC-linux-x86_64.tar.gz
           retention-days: 14
 
