@@ -68,6 +68,29 @@ NPC/
 - Linux: `fontconfig`, `libxkbcommon`, `wayland` (já vêm no Manjaro/KDE)
 - Opcional: ImageMagick (para `scripts/snapshots.sh`)
 
+### Windows
+
+**Só para usar:** baixe o `.exe` pronto. No GitHub, abra **Actions → Windows**, clique na execução mais recente (✅) e baixe **NPC-windows** em *Artifacts*. Descompacte e abra o `NPC.exe`. O GitHub compila sozinho a cada envio para `main` ou `dev`.
+
+**Para compilar no Windows**, instale, nesta ordem (o padrão de cada instalador serve):
+
+1. **Git**: <https://git-scm.com/download/win>
+2. **Visual Studio Build Tools**: <https://visualstudio.microsoft.com/visual-cpp-build-tools/>, marcando **"Desenvolvimento para desktop com C++"**
+3. **Rust**: <https://rustup.rs> (`rustup-init.exe`, opção padrão)
+4. **CMake**: <https://cmake.org/download/> (marque "Add CMake to the PATH"); compila o Opus da voz
+
+Depois, num terminal novo (PowerShell):
+
+```powershell
+git clone https://github.com/NandsonCunha/NPC.git
+cd NPC
+git checkout dev
+cargo run -p npc-client --release
+```
+
+A primeira compilação demora (10–20 min). Os dados ficam em `%APPDATA%\npc`.
+Na primeira vez que o app abrir um servidor, o **Firewall do Windows** pergunta: permita em **redes privadas**.
+
 ## Rodar
 
 ```bash

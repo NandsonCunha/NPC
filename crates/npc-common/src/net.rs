@@ -117,6 +117,24 @@ fn transport(keep_alive: bool) -> Arc<quinn::TransportConfig> {
     Arc::new(t)
 }
 
+/// Abre a porta UDP. Em `[::]`, aceita IPv4 **e** IPv6: no Linux isso já é o padrão, mas no
+/// Windows `[::]` sozinho só fala IPv6 (e aí Tailscale e rede local não funcionariam).
+fn bind_udp(addr: SocketAddr) -> std::io::Result<std::net::UdpSocket> {
+    use socket2::{Domain, Protocol, Socket, Type};
+    let socket = Socket::new(Domain::for_address(addr), Type::DGRAM, Some(Protocol::UDP))?;
+    if addr.is_ipv6() {
+        socket.set_only_v6(false)?;
+    }
+    socket.bind(&addr.into())?;
+    Ok(socket.into())
+}
+
+fn endpoint(bind: SocketAddr, server: Option<quinn::ServerConfig>) -> Result<quinn::Endpoint> {
+    let socket = bind_udp(bind).with_context(|| format!("não consegui abrir a porta {bind}"))?;
+    let runtime = quinn::default_runtime().ok_or_else(|| anyhow!("sem runtime Tokio"))?;
+    Ok(quinn::Endpoint::new(quinn::EndpointConfig::default(), server, socket, runtime)?)
+}
+
 pub fn server_endpoint(bind: SocketAddr, cert_der: &[u8], key_der: &[u8]) -> Result<quinn::Endpoint> {
     let mut tls = rustls::ServerConfig::builder_with_provider(provider())
         .with_protocol_versions(&[&rustls::version::TLS13])?
@@ -128,7 +146,7 @@ pub fn server_endpoint(bind: SocketAddr, cert_der: &[u8], key_der: &[u8]) -> Res
     tls.alpn_protocols = vec![ALPN.to_vec()];
     let mut cfg = quinn::ServerConfig::with_crypto(Arc::new(QuicServerConfig::try_from(tls)?));
     cfg.transport_config(transport(false));
-    quinn::Endpoint::server(cfg, bind).with_context(|| format!("não consegui abrir a porta {bind}"))
+    endpoint(bind, Some(cfg))
 }
 
 pub fn client_endpoint(host_fingerprint: [u8; 32]) -> Result<quinn::Endpoint> {
@@ -142,10 +160,9 @@ pub fn client_endpoint(host_fingerprint: [u8; 32]) -> Result<quinn::Endpoint> {
     let mut cfg = quinn::ClientConfig::new(Arc::new(QuicClientConfig::try_from(tls)?));
     cfg.transport_config(transport(true));
 
-    let mut endpoint = quinn::Endpoint::client("[::]:0".parse()?)
-        .or_else(|_| quinn::Endpoint::client("0.0.0.0:0".parse().unwrap()))?;
-    endpoint.set_default_client_config(cfg);
-    Ok(endpoint)
+    let mut ep = endpoint("[::]:0".parse()?, None).or_else(|_| endpoint("0.0.0.0:0".parse().unwrap(), None))?;
+    ep.set_default_client_config(cfg);
+    Ok(ep)
 }
 
 /// Aceita só o certificado cujo SHA-256 bate com o do convite.
@@ -250,5 +267,23 @@ mod tests {
     fn porta_padrao() {
         let inv = Invite::parse(&format!("npc://1.2.3.4/abc#{}", "11".repeat(32))).unwrap();
         assert_eq!(inv.port, DEFAULT_PORT);
+    }
+}
+
+#[cfg(test)]
+mod dual_stack_tests {
+    use super::*;
+
+    /// `[::]` precisa aceitar IPv4 também (no Windows não é o padrão).
+    #[tokio::test]
+    async fn porta_em_ipv6_aceita_ipv4() {
+        let socket = bind_udp("[::]:0".parse().unwrap()).unwrap();
+        let port = socket.local_addr().unwrap().port();
+        let sender = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+        sender.send_to(b"oi", ("127.0.0.1", port)).unwrap();
+        socket.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+        let mut buf = [0u8; 8];
+        let (n, _) = socket.recv_from(&mut buf).unwrap();
+        assert_eq!(&buf[..n], b"oi");
     }
 }

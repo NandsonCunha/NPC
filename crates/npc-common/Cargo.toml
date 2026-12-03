@@ -23,6 +23,7 @@ quinn = { workspace = true }
 rustls = { workspace = true }
 rcgen = { workspace = true }
 tokio = { workspace = true }
+socket2 = { workspace = true }
 
 [dev-dependencies]
 tempfile = { workspace = true }

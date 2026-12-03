@@ -38,6 +38,7 @@ tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "sync",
 if-addrs = "0.13"
 # Abrir a porta no roteador (UPnP). Versão síncrona: leve, roda numa thread à parte.
 igd-next = "0.18"
+socket2 = "0.6"
 # Voz: captura/reprodução de áudio e codec Opus (libopus do sistema, via pkg-config)
 cpal = "0.18"
 opus = "0.4"
