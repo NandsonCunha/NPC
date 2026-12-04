@@ -1,13 +1,12 @@
-# Compila o NPC para Windows e Linux a cada envio.
-# Os executáveis ficam em Actions → (execução) → Artifacts.
+# Compila o NPC para Windows e Linux. Só roda quando alguém pede:
 #
-# Versão nova: `git tag v0.2.0 && git push origin v0.2.0`. Além de compilar,
-# cria a página em Releases com os executáveis anexados.
+# - Versão nova: `git tag v0.2.0 && git push origin v0.2.0`. Compila e cria a
+#   página em Releases com os executáveis anexados.
+# - Só testar: Actions → Build → "Run workflow" (os executáveis ficam em Artifacts).
 name: Build
 
 on:
   push:
-    branches: [main, dev]
     tags: ["v*"]
   workflow_dispatch:
 

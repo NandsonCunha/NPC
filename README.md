@@ -70,7 +70,7 @@ NPC/
 
 ### Windows
 
-**Só para usar:** baixe o `.exe` pronto. No GitHub, abra **Actions → Build**, clique na execução mais recente (✅) e baixe **NPC-windows** em *Artifacts*. Descompacte e abra o `NPC.exe`. O GitHub compila sozinho a cada envio para `main` ou `dev`.
+**Só para usar:** baixe o `.exe` pronto. No GitHub, abra **Actions → Build**, clique na execução mais recente (✅) e baixe **NPC-windows** em *Artifacts*. Descompacte e abra o `NPC.exe`. Os executáveis só são gerados quando uma versão nova é criada (tag `v*`) ou pelo botão **Run workflow** em Actions → Build. As versões ficam em **Releases**.
 
 No **Linux**, baixe **NPC-linux-AppImage** no mesmo lugar, descompacte e dê permissão de executar
 (botão direito → Propriedades → Permissões → "É executável", ou `chmod +x NPC-x86_64.AppImage`). Depois é só abrir com dois cliques.
