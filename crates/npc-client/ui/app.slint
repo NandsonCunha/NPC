@@ -3,7 +3,7 @@ import { AppState } from "state.slint";
 import { Avatar, IconButton, Button, Field, Icon, Segmented } from "components.slint";
 import { Sidebar } from "sidebar.slint";
 import { ChatView, HomeView } from "chat.slint";
-import { RightPanel } from "right-panel.slint";
+import { RightPanel, MiniCall } from "right-panel.slint";
 import { ProfilePage } from "profile.slint";
 import { LoginPage } from "login.slint";
 
@@ -350,14 +350,23 @@ export component AppWindow inherits Window {
             if AppState.page == "profile": ProfilePage { horizontal-stretch: 1; }
             if AppState.page != "profile" && AppState.current-server < 0: HomeView { horizontal-stretch: 1; }
             if AppState.page != "profile" && AppState.current-server >= 0: ChatView { horizontal-stretch: 1; }
-            if AppState.page != "profile" && AppState.current-server >= 0: RightPanel { width: 340px; }
+            // Cresce com a janela: 3 pessoas por linha na call
+            if AppState.page != "profile" && AppState.current-server >= 0: RightPanel { width: max(380px, min(620px, root.width * 0.32)); }
         }
     }
 
     if AppState.dialog != "": Dialog { }
 
     // Aviso temporário (toast)
-    if AppState.toast != "": Rectangle {
+    // Call minimizada (ou aberta em outro servidor/página): janelinha no canto inferior direito
+    if AppState.logged-in && AppState.voice-channel >= 0
+        && !(AppState.page == "server" && AppState.current-server == AppState.voice-server && !AppState.call-minimized): MiniCall {
+        width: max(380px, min(620px, root.width * 0.32)) - 32px;
+        x: root.width - self.width - 16px;
+        y: root.height - self.height - 16px;
+    }
+
+        if AppState.toast != "": Rectangle {
         y: root.height - self.height - 24px;
         x: (root.width - self.width) / 2;
         height: 40px;

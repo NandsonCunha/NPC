@@ -33,6 +33,8 @@ pub struct Hub {
     clients: Mutex<HashMap<u64, Client>>,
     /// Quem está em canal de voz, por usuário.
     voice: Mutex<HashMap<i64, VoiceMember>>,
+    /// Mutados na call por um admin (vale até o host reiniciar, mesmo saindo e voltando).
+    voice_forced: Mutex<std::collections::HashSet<i64>>,
     next_conn: AtomicU64,
 }
 
@@ -44,6 +46,7 @@ impl Hub {
             owner,
             clients: Mutex::default(),
             voice: Mutex::default(),
+            voice_forced: Mutex::default(),
             next_conn: AtomicU64::new(1),
         })
     }
@@ -108,7 +111,7 @@ impl Hub {
         let targets: Vec<i64> = {
             let voice = self.voice.lock().await;
             let Some(me) = voice.get(&author) else { return };
-            if me.muted {
+            if me.muted || me.forced {
                 return;
             }
             voice
@@ -531,9 +534,10 @@ async fn handle_command(
             if db::channel_kind(&hub.db, channel_id).await? != Some(ChannelKind::Voice) {
                 return reply(err(ErrorCode::NotFound, "canal de voz não encontrado"));
             }
+            let forced = hub.voice_forced.lock().await.contains(&user_id);
             let mut voice = hub.voice.lock().await;
             let (muted, deafened) = voice.get(&user_id).map(|m| (m.muted, m.deafened)).unwrap_or((false, false));
-            voice.insert(user_id, VoiceMember { user_id, channel_id, muted, deafened });
+            voice.insert(user_id, VoiceMember { user_id, channel_id, muted, deafened, forced });
             drop(voice);
             hub.broadcast_voice().await;
         }
@@ -550,6 +554,29 @@ async fn handle_command(
             if changed {
                 hub.broadcast_voice().await;
             }
+        }
+        ClientMsg::VoiceForceMute { user_id: target, muted } => {
+            if !is_owner {
+                return reply(err(ErrorCode::Forbidden, "só o dono pode mutar alguém na call"));
+            }
+            if target == user_id {
+                return reply(err(ErrorCode::InvalidInput, "use o seu botão de microfone"));
+            }
+            if muted {
+                hub.voice_forced.lock().await.insert(target);
+            } else {
+                hub.voice_forced.lock().await.remove(&target);
+            }
+            if let Some(m) = hub.voice.lock().await.get_mut(&target) {
+                m.forced = muted;
+            }
+            hub.broadcast_voice().await;
+        }
+        ClientMsg::VoiceDisconnect { user_id: target } => {
+            if !is_owner {
+                return reply(err(ErrorCode::Forbidden, "só o dono pode tirar alguém da call"));
+            }
+            hub.leave_voice(target).await;
         }
         ClientMsg::Ping => reply(ServerMsg::Pong)?,
         ClientMsg::Hello { .. } | ClientMsg::Auth { .. } => {

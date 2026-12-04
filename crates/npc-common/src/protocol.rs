@@ -16,7 +16,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::identity::PublicKey;
 
-pub const PROTOCOL_VERSION: u16 = 1;
+pub const PROTOCOL_VERSION: u16 = 2;
 pub const ALPN: &[u8] = b"npc/1";
 
 /// Porta padrão do host.
@@ -109,6 +109,8 @@ pub struct VoiceMember {
     pub channel_id: i64,
     pub muted: bool,
     pub deafened: bool,
+    /// Mutado por um admin: não consegue se desmutar, e o host não repassa o áudio.
+    pub forced: bool,
 }
 
 /// Pacotes de voz: datagramas QUIC (não confiáveis, sem fila), um a cada 20 ms com áudio Opus.
@@ -252,6 +254,15 @@ pub enum ClientMsg {
     VoiceFlags {
         muted: bool,
         deafened: bool,
+    },
+    /// Admin: mutar (ou desmutar) alguém na call.
+    VoiceForceMute {
+        user_id: i64,
+        muted: bool,
+    },
+    /// Admin: tirar alguém da call.
+    VoiceDisconnect {
+        user_id: i64,
     },
     /// Gera um convite. `None` = sem limite.
     CreateInvite {

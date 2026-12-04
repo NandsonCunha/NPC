@@ -53,6 +53,8 @@ export global AppState {
     in-out property <bool> muted: false;
     in-out property <bool> deafened: false;
     in-out property <bool> sharing: false;
+    in-out property <bool> call-minimized: false;    // call aberta, mas só a janelinha no canto
+    in property <bool> force-muted: false;           // um admin me mutou na call
 
     // Eu (perfil)
     in-out property <string> my-name;
@@ -79,6 +81,10 @@ export global AppState {
     callback toggle-mute();
     callback toggle-deafen();
     callback toggle-share();
+    callback set-peer-volume(int, float);            // id, volume (0..2), só para mim
+    callback toggle-peer-local-mute(int);            // silenciar/ouvir alguém só para mim
+    callback force-mute-peer(int, bool);             // admin: mutar alguém na call
+    callback disconnect-peer(int);                   // admin: tirar alguém da call
     callback save-profile(string, string, string);   // nome, bio, status
     callback create-server(string, string);          // nome, descrição
     callback join-invite(string);

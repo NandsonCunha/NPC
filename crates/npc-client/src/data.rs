@@ -361,6 +361,63 @@ pub fn servers_path(username: &str) -> PathBuf {
     data_dir().join(format!("servers-{username}.json"))
 }
 
+/// Volume de cada pessoa na call, só para mim (por chave pública, vale em todo servidor).
+#[derive(Serialize, Deserialize, Default, Debug, Clone, PartialEq)]
+pub struct VoicePrefs {
+    /// 1.0 = normal; ausente = 1.0.
+    pub volumes: HashMap<String, f32>,
+    /// Silenciadas só para mim.
+    pub muted: HashSet<String>,
+}
+
+impl VoicePrefs {
+    fn path(username: &str) -> PathBuf {
+        data_dir().join(format!("voz-{username}.json"))
+    }
+
+    pub fn load(username: &str) -> Self {
+        Self::load_from(&Self::path(username))
+    }
+
+    pub fn load_from(path: &Path) -> Self {
+        std::fs::read(path).ok().and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_default()
+    }
+
+    pub fn save(&self, username: &str) -> anyhow::Result<()> {
+        self.save_to(&Self::path(username))
+    }
+
+    pub fn save_to(&self, path: &Path) -> anyhow::Result<()> {
+        write_private(path, serde_json::to_string_pretty(self)?.as_bytes())
+    }
+
+    /// (volume, silenciada) de uma pessoa.
+    pub fn get(&self, key: &str) -> (f32, bool) {
+        (self.volumes.get(key).copied().unwrap_or(1.0), self.muted.contains(key))
+    }
+
+    /// O volume que o motor de áudio deve usar.
+    pub fn effective(&self, key: &str) -> f32 {
+        let (v, m) = self.get(key);
+        if m { 0.0 } else { v }
+    }
+
+    pub fn set_volume(&mut self, key: &str, volume: f32) {
+        let v = volume.clamp(0.0, 2.0);
+        if (v - 1.0).abs() < 0.005 {
+            self.volumes.remove(key);
+        } else {
+            self.volumes.insert(key.to_string(), v);
+        }
+    }
+
+    pub fn toggle_muted(&mut self, key: &str) {
+        if !self.muted.remove(key) {
+            self.muted.insert(key.to_string());
+        }
+    }
+}
+
 pub fn load_servers(username: &str) -> Vec<SavedServer> {
     std::fs::read_to_string(servers_path(username)).ok().and_then(|t| serde_json::from_str(&t).ok()).unwrap_or_default()
 }
@@ -631,5 +688,24 @@ mod tests {
         assert!(!s.send(ClientMsg::Ping), "offline não envia");
         s.apply(NetEvent::Connecting);
         assert_eq!(s.status, ConnStatus::Offline("caiu".into()), "nova tentativa não pisca \"conectando\"");
+    }
+
+    #[test]
+    fn preferencias_de_volume() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("voz.json");
+        let mut p = VoicePrefs::default();
+        assert_eq!(p.get("abc"), (1.0, false));
+        p.set_volume("abc", 1.5);
+        p.toggle_muted("abc");
+        assert_eq!(p.effective("abc"), 0.0, "silenciada vence o volume");
+        p.save_to(&path).unwrap();
+        let mut q = VoicePrefs::load_from(&path);
+        assert_eq!(q, p);
+        q.toggle_muted("abc");
+        assert_eq!(q.effective("abc"), 1.5);
+        q.set_volume("abc", 1.0);
+        assert!(q.volumes.is_empty(), "100% não precisa ser guardado");
+        assert_eq!(VoicePrefs::load_from(&dir.path().join("nada.json")), VoicePrefs::default());
     }
 }

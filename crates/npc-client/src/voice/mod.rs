@@ -30,6 +30,8 @@ const BITRATE: i32 = 32_000;
 /// Estado dividido entre as threads de áudio e a interface.
 struct Shared {
     peers: Mutex<HashMap<i64, PeerStream>>,
+    /// Volume de cada pessoa só para mim (1.0 = normal, 0 = silenciada, até 2.0).
+    volumes: Mutex<HashMap<i64, f32>>,
     muted: AtomicBool,
     deafened: AtomicBool,
     /// Meu nível (f32 em bits) e se estou transmitindo.
@@ -42,10 +44,13 @@ impl Shared {
     fn mix(&self, out: &mut [f32; FRAME]) {
         out.fill(0.0);
         let mut tmp = [0.0f32; FRAME];
+        let volumes = self.volumes.lock().unwrap().clone();
         let mut peers = self.peers.lock().unwrap();
-        for p in peers.values_mut() {
+        for (id, p) in peers.iter_mut() {
+            // Sempre tira do buffer (mesmo silenciada), para não acumular atraso
             if p.pop(&mut tmp) {
-                out.iter_mut().zip(tmp.iter()).for_each(|(o, t)| *o += t);
+                let v = volumes.get(id).copied().unwrap_or(1.0);
+                out.iter_mut().zip(tmp.iter()).for_each(|(o, t)| *o += t * v);
             }
         }
         // Evita estourar quando várias pessoas falam juntas
@@ -69,6 +74,7 @@ impl VoiceEngine {
     pub fn start(send: UnboundedSender<Vec<u8>>) -> Result<Self> {
         let shared = Arc::new(Shared {
             peers: Mutex::new(HashMap::new()),
+            volumes: Mutex::new(HashMap::new()),
             muted: AtomicBool::new(false),
             deafened: AtomicBool::new(false),
             my_level: AtomicU32::new(0),
@@ -111,6 +117,11 @@ impl VoiceEngine {
         if deafened {
             self.shared.peers.lock().unwrap().clear();
         }
+    }
+
+    /// Volume de uma pessoa só para mim (0 = silenciada; até 2.0 = o dobro).
+    pub fn set_volume(&self, user_id: i64, volume: f32) {
+        self.shared.volumes.lock().unwrap().insert(user_id, volume.clamp(0.0, 2.0));
     }
 
     /// Tira quem saiu da call.
@@ -298,6 +309,7 @@ mod tests {
     fn duas_pessoas_misturadas() {
         let shared = Shared {
             peers: Mutex::new(HashMap::new()),
+            volumes: Mutex::new(HashMap::new()),
             muted: AtomicBool::new(false),
             deafened: AtomicBool::new(false),
             my_level: AtomicU32::new(0),
@@ -325,5 +337,46 @@ mod tests {
         }
         assert!(rms(&out) > 0.05, "tem som misturado");
         assert!(out.iter().all(|s| s.abs() <= 1.0));
+    }
+}
+
+#[cfg(test)]
+mod volume_tests {
+    use super::*;
+
+    #[test]
+    fn volume_por_pessoa() {
+        let shared = Shared {
+            peers: Mutex::new(HashMap::new()),
+            volumes: Mutex::new(HashMap::new()),
+            muted: AtomicBool::new(false),
+            deafened: AtomicBool::new(false),
+            my_level: AtomicU32::new(0),
+            speaking: AtomicBool::new(false),
+        };
+        let mut enc = opus::Encoder::new(RATE, opus::Channels::Mono, opus::Application::Voip).unwrap();
+        let mut p = PeerStream::new().unwrap();
+        let mut phase = 0.0f32;
+        for seq in 0..8u16 {
+            let mut f = [0.0f32; FRAME];
+            for s in &mut f {
+                *s = phase.sin() * 0.2;
+                phase += 0.06;
+            }
+            p.push(seq, &enc.encode_vec_float(&f, 400).unwrap());
+        }
+        shared.peers.lock().unwrap().insert(7, p);
+        let mut out = [0.0f32; FRAME];
+        shared.mix(&mut out);
+        shared.mix(&mut out);
+        let normal = rms(&out);
+        // Silenciada só para mim: some do som, mas continua "falando" (nível antes do volume)
+        shared.volumes.lock().unwrap().insert(7, 0.0);
+        shared.mix(&mut out);
+        assert_eq!(rms(&out), 0.0);
+        assert!(shared.peers.lock().unwrap()[&7].level > 0.05);
+        shared.volumes.lock().unwrap().insert(7, 2.0);
+        shared.mix(&mut out);
+        assert!(rms(&out) > normal * 1.5, "mais alto");
     }
 }

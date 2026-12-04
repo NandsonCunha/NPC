@@ -18,7 +18,8 @@ use std::rc::Rc;
 use std::sync::{Arc, Mutex};
 
 use npc_client::data::{
-    AppData, ConnStatus, ServerConn, delete_cache, delete_host_dir, load_servers, new_host_dir, save_servers,
+    AppData, ConnStatus, ServerConn, VoicePrefs, delete_cache, delete_host_dir, load_servers, new_host_dir,
+    save_servers,
 };
 use npc_client::net::{Emit, Net, NetEvent};
 use npc_client::voice::VoiceEngine;
@@ -60,6 +61,8 @@ struct Ctx {
     invite_routes: Vec<(&'static str, String)>,
     /// Microfone e alto-falante abertos (só enquanto estou numa call).
     voice: Option<VoiceEngine>,
+    /// Volume de cada pessoa na call, só para mim.
+    voice_prefs: VoicePrefs,
 }
 
 impl Ctx {
@@ -96,10 +99,32 @@ impl Ctx {
             }
         }
         self.voice = None;
+        app.set_call_minimized(false);
+        app.set_force_muted(false);
         app.set_voice_server(-1);
         app.set_voice_channel(-1);
         app.set_sharing(false);
         app.set_participants(model(vec![]));
+    }
+
+    /// Servidor da call atual (índice).
+    fn voice_server(&self, ui: &AppWindow) -> Option<usize> {
+        let vs = ui.global::<AppState>().get_voice_server();
+        (vs >= 0 && (vs as usize) < self.data.servers.len()).then_some(vs as usize)
+    }
+
+    /// Chave pública (hex) de alguém do servidor da call.
+    fn voice_peer_key(&self, ui: &AppWindow, user_id: i64) -> Option<String> {
+        let s = &self.data.servers[self.voice_server(ui)?];
+        s.member(user_id).map(|u| u.public_key.to_hex())
+    }
+
+    fn save_voice_prefs(&self) {
+        if let Some(u) = self.username()
+            && let Err(e) = self.voice_prefs.save(&u)
+        {
+            eprintln!("Não consegui salvar os volumes: {e:#}");
+        }
     }
 
     /// Manda para o host (e para o motor de áudio) o meu mudo/ensurdecido.
@@ -133,6 +158,7 @@ impl Ctx {
     fn connect_saved(&mut self) -> Vec<String> {
         let mut warnings = vec![];
         let Some(user) = self.username() else { return warnings };
+        self.voice_prefs = VoicePrefs::load(&user);
         let mut port_changed = false;
         for saved in load_servers(&user) {
             let Ok(mut invite) = Invite::parse(&saved.invite) else { continue };
@@ -263,7 +289,8 @@ fn redraw(ui: &AppWindow, ctx: &Ctx) {
     refresh_voice(ui, ctx);
 }
 
-/// Atualiza a lista da call (quem está e quem está falando). No modo demo a lista é simulada.
+/// Atualiza a lista da call (quem está e quem está falando) e os volumes do motor de áudio.
+/// No modo demo a lista é simulada.
 fn refresh_voice(ui: &AppWindow, ctx: &Ctx) {
     if ctx.demo {
         return;
@@ -275,12 +302,28 @@ fn refresh_voice(ui: &AppWindow, ctx: &Ctx) {
         Some(v) => (v.speaking_peers(), v.me_speaking()),
         None => (vec![], false),
     };
-    let parts = voice_participants(s, vc as i64, &ctx.me(), &speaking, me_speaking);
-    // Só troca o modelo se algo mudou (evita redesenhar a cada 150 ms à toa)
+    let parts = voice_participants(s, vc as i64, &ctx.me(), &speaking, me_speaking, &ctx.voice_prefs);
+    if let Some(v) = &ctx.voice {
+        for m in s.voice.iter().filter(|m| m.channel_id == vc as i64) {
+            if let Some(u) = s.member(m.user_id) {
+                v.set_volume(m.user_id, ctx.voice_prefs.effective(&u.public_key.to_hex()));
+            }
+        }
+    }
+    app.set_force_muted(parts.iter().any(|p| p.me && p.forced));
+
+    // Mesmas pessoas na mesma ordem: atualiza só as linhas que mudaram (assim o menu ⋮
+    // aberto não fecha a cada atualização de "quem está falando")
     let old = app.get_participants();
-    let same =
-        old.row_count() == parts.len() && parts.iter().enumerate().all(|(i, p)| old.row_data(i).as_ref() == Some(p));
-    if !same {
+    let same_people = old.row_count() == parts.len()
+        && parts.iter().enumerate().all(|(i, p)| old.row_data(i).is_some_and(|o| o.id == p.id));
+    if same_people {
+        for (i, p) in parts.into_iter().enumerate() {
+            if old.row_data(i).as_ref() != Some(&p) {
+                old.set_row_data(i, p);
+            }
+        }
+    } else {
         app.set_participants(model(parts));
     }
 }
@@ -346,6 +389,7 @@ fn main() -> Result<(), slint::PlatformError> {
         invite_code: None,
         invite_routes: vec![],
         voice: None,
+        voice_prefs: VoicePrefs::default(),
     }));
 
     // A rede chama `emit` (de outra thread): guarda o evento e acorda a interface.
@@ -431,7 +475,30 @@ fn main() -> Result<(), slint::PlatformError> {
                     _ => None,
                 };
                 let welcomed = matches!(ev, NetEvent::Welcome(_));
+                // Como eu estava na call antes desta atualização (para notar ações de um admin)
+                let my_voice = |s: &ServerConn| {
+                    let me = s.me.as_ref()?.id;
+                    s.voice.iter().find(|v| v.user_id == me).copied()
+                };
+                let voice_before = matches!(ev, NetEvent::Msg(ServerMsg::VoiceStates(_)))
+                    .then(|| my_voice(&c.data.servers[idx]))
+                    .flatten();
                 let changed = c.data.servers[idx].apply(ev);
+                if let Some(before) = voice_before
+                    && app.get_voice_server() == idx as i32
+                {
+                    match my_voice(&c.data.servers[idx]) {
+                        None => {
+                            c.stop_voice(&ui);
+                            app.set_toast("Um admin tirou você da call".into());
+                        }
+                        Some(now) if now.forced && !before.forced => {
+                            app.set_toast("Um admin mutou você nesta call".into())
+                        }
+                        Some(now) if !now.forced && before.forced => app.set_toast("Um admin tirou o seu mudo".into()),
+                        _ => {}
+                    }
+                }
 
                 if let Some(reason) = join_failed {
                     // Convite não funcionou: tira da lista e mostra o erro no diálogo
@@ -888,6 +955,11 @@ fn main() -> Result<(), slint::PlatformError> {
             if c.demo {
                 let my_id = s.me.as_ref().map(|u| u.id);
                 let mut parts = vec![VoiceParticipant {
+                    id: 0,
+                    forced: false,
+                    volume: 1.0,
+                    local_muted: false,
+                    can_moderate: false,
                     name: c.my_name.as_str().into(),
                     initials: initials(&c.my_name).into(),
                     color: c.my_color,
@@ -895,13 +967,20 @@ fn main() -> Result<(), slint::PlatformError> {
                     muted: app.get_muted(),
                     me: true,
                 }];
-                for m in s.members.iter().filter(|m| m.online && Some(m.id) != my_id).take(2) {
+                // Demonstração: todo mundo na call, com um exemplo de cada situação
+                for m in s.members.iter().filter(|m| Some(m.id) != my_id).take(8) {
+                    let n = m.display_name.as_str();
                     parts.push(VoiceParticipant {
+                        id: m.id as i32,
+                        forced: n == "Gui",
+                        volume: if n == "Bia" { 1.4 } else { 1.0 },
+                        local_muted: n == "Carol",
+                        can_moderate: true,
                         name: m.display_name.as_str().into(),
                         initials: initials(&m.display_name).into(),
                         color: color_for(&m.public_key),
                         speaking: false,
-                        muted: false,
+                        muted: n == "Rafa",
                         me: false,
                     });
                 }
@@ -989,6 +1068,52 @@ fn main() -> Result<(), slint::PlatformError> {
         }
     });
 
+    app.on_set_peer_volume({
+        let (ui, ctx) = (ui.as_weak(), ctx.clone());
+        move |id, volume| {
+            let ui = ui.unwrap();
+            let mut c = ctx.borrow_mut();
+            let Some(key) = c.voice_peer_key(&ui, id as i64) else { return };
+            c.voice_prefs.set_volume(&key, volume);
+            c.save_voice_prefs();
+            refresh_voice(&ui, &c);
+        }
+    });
+
+    app.on_toggle_peer_local_mute({
+        let (ui, ctx) = (ui.as_weak(), ctx.clone());
+        move |id| {
+            let ui = ui.unwrap();
+            let mut c = ctx.borrow_mut();
+            let Some(key) = c.voice_peer_key(&ui, id as i64) else { return };
+            c.voice_prefs.toggle_muted(&key);
+            c.save_voice_prefs();
+            refresh_voice(&ui, &c);
+        }
+    });
+
+    app.on_force_mute_peer({
+        let (ui, ctx) = (ui.as_weak(), ctx.clone());
+        move |id, muted| {
+            let ui = ui.unwrap();
+            let c = ctx.borrow();
+            if let Some(i) = c.voice_server(&ui) {
+                c.data.servers[i].send(ClientMsg::VoiceForceMute { user_id: id as i64, muted });
+            }
+        }
+    });
+
+    app.on_disconnect_peer({
+        let (ui, ctx) = (ui.as_weak(), ctx.clone());
+        move |id| {
+            let ui = ui.unwrap();
+            let c = ctx.borrow();
+            if let Some(i) = c.voice_server(&ui) {
+                c.data.servers[i].send(ClientMsg::VoiceDisconnect { user_id: id as i64 });
+            }
+        }
+    });
+
     let update_me = {
         let ui = ui.as_weak();
         move || {
@@ -1008,6 +1133,9 @@ fn main() -> Result<(), slint::PlatformError> {
         move || {
             let ui = ui.unwrap();
             let app = ui.global::<AppState>();
+            if app.get_force_muted() {
+                app.set_toast("Um admin mutou você nesta call".into());
+            }
             let m = !app.get_muted();
             app.set_muted(m);
             if !m {
@@ -1197,6 +1325,8 @@ fn main() -> Result<(), slint::PlatformError> {
                     }
                 }
                 "profile" => app.invoke_open_profile(),
+                "minimize" => app.set_call_minimized(true),
+                "home" => app.invoke_go_home(),
                 "login" => app.set_logged_in(false),
                 "join" => app.set_dialog("join".into()),
                 "create" => app.set_dialog("create".into()),

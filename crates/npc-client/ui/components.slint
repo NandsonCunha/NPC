@@ -53,12 +53,74 @@ export struct BanItem {
 }
 
 export struct VoiceParticipant {
+    id: int,
     name: string,
     initials: string,
     color: color,
     speaking: bool,
     muted: bool,
     me: bool,
+    forced: bool,        // mutado por um admin
+    volume: float,       // só para mim: 0..2 (1 = normal)
+    local-muted: bool,   // silenciado só para mim
+    can-moderate: bool,  // sou o dono e não é eu: posso mutar/desconectar
+}
+
+// Controle deslizante de volume (0 a 2 = 0% a 200%)
+export component VolumeSlider inherits Rectangle {
+    in-out property <float> value: 1;
+    in property <float> maximum: 2;
+    callback changed(float);
+
+    height: 24px;
+    property <length> knob: 14px;
+    property <length> pos: (self.width - knob) * value / maximum;
+
+    track := Rectangle {
+        y: (parent.height - 4px) / 2;
+        height: 4px;
+        border-radius: 2px;
+        background: Theme.elevated;
+    }
+    Rectangle {
+        x: 0;
+        y: (parent.height - 4px) / 2;
+        width: pos + knob / 2;
+        height: 4px;
+        border-radius: 2px;
+        background: value > 1 ? Theme.warning : Theme.accent;
+    }
+    // Marca do 100%
+    Rectangle {
+        x: (parent.width - knob) / 2 + knob / 2 - 1px;
+        y: (parent.height - 10px) / 2;
+        width: 2px;
+        height: 10px;
+        background: Theme.text-faint;
+    }
+    Rectangle {
+        x: pos;
+        y: (parent.height - knob) / 2;
+        width: knob;
+        height: knob;
+        border-radius: knob / 2;
+        background: #ffffff;
+        drop-shadow-blur: 4px;
+        drop-shadow-color: #00000060;
+    }
+    ta := TouchArea {
+        mouse-cursor: pointer;
+        function set(x: length) {
+            // Gruda no 100% quando passa perto
+            let v = max(0, min(root.maximum, (x - knob / 2) / (root.width - knob) * root.maximum));
+            root.value = abs(v - 1) < 0.06 ? 1 : round(v * 100) / 100;
+            root.changed(root.value);
+        }
+        pointer-event(e) => {
+            if e.kind == PointerEventKind.down && e.button == PointerEventButton.left { self.set(self.mouse-x); }
+        }
+        moved => { if self.pressed { self.set(self.mouse-x); } }
+    }
 }
 
 export component Icon inherits Image {

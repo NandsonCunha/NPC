@@ -382,3 +382,44 @@ async fn voz_repassa_so_para_o_mesmo_canal() {
 
     t.running.shutdown().await;
 }
+
+#[tokio::test]
+async fn admin_muta_e_tira_da_call() {
+    let t = setup().await;
+    let inv = t.invite(None, None).await;
+    let mut owner = Session::connect(&t.no_code(), &t.owner, "Marina").await.unwrap();
+    let mut l = Session::connect(&inv, &Identity::generate(), "Lucas").await.unwrap();
+    let voz = owner.welcome.channels.iter().find(|c| c.kind == ChannelKind::Voice).unwrap().id;
+    let lucas_id = l.welcome.me.id;
+
+    owner.send(&ClientMsg::JoinVoice { channel_id: voz }).await.unwrap();
+    l.send(&ClientMsg::JoinVoice { channel_id: voz }).await.unwrap();
+    expect(&mut owner, |m| matches!(m, ServerMsg::VoiceStates(v) if v.len() == 2)).await;
+
+    // Quem não é dono não pode
+    l.send(&ClientMsg::VoiceDisconnect { user_id: owner.welcome.me.id }).await.unwrap();
+    expect(&mut l, |m| matches!(m, ServerMsg::Error { code: ErrorCode::Forbidden, .. })).await;
+
+    // Dono muta o Lucas: o áudio dele para de chegar, e ele não consegue se desmutar
+    owner.send(&ClientMsg::VoiceForceMute { user_id: lucas_id, muted: true }).await.unwrap();
+    expect(&mut l, |m| matches!(m, ServerMsg::VoiceStates(v) if v.iter().any(|x| x.user_id == lucas_id && x.forced)))
+        .await;
+    l.send(&ClientMsg::VoiceFlags { muted: false, deafened: false }).await.unwrap();
+    l.send_datagram(voice_packet::client(1, b"oi")).unwrap();
+    assert!(tokio::time::timeout(Duration::from_millis(300), owner.read_datagram()).await.is_err());
+
+    // Sair e voltar não tira o mudo do admin
+    l.send(&ClientMsg::LeaveVoice).await.unwrap();
+    l.send(&ClientMsg::JoinVoice { channel_id: voz }).await.unwrap();
+    expect(
+        &mut owner,
+        |m| matches!(m, ServerMsg::VoiceStates(v) if v.iter().any(|x| x.user_id == lucas_id && x.forced)),
+    )
+    .await;
+
+    // Desconectar da call
+    owner.send(&ClientMsg::VoiceDisconnect { user_id: lucas_id }).await.unwrap();
+    expect(&mut l, |m| matches!(m, ServerMsg::VoiceStates(v) if v.len() == 1 && v[0].user_id != lucas_id)).await;
+
+    t.running.shutdown().await;
+}

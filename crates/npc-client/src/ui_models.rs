@@ -126,23 +126,31 @@ pub fn voice_participants(
     me: &Me,
     speaking: &[i64],
     me_speaking: bool,
+    prefs: &npc_client::data::VoicePrefs,
 ) -> Vec<VoiceParticipant> {
     let my_id = s.me.as_ref().map(|u| u.id);
+    let owner = s.i_am_owner();
     let mut out: Vec<VoiceParticipant> = s
         .voice
         .iter()
         .filter(|v| v.channel_id == channel)
         .map(|v| {
             let mine = Some(v.user_id) == my_id;
-            let (name, color) = if mine {
-                (me.name.to_string(), me.color)
+            let (name, color, key) = if mine {
+                (me.name.to_string(), me.color, String::new())
             } else {
                 match s.member(v.user_id) {
-                    Some(u) => (u.display_name.clone(), color_for(&u.public_key)),
-                    None => ("Alguém".to_string(), crate::util::rgb(0x565f89)),
+                    Some(u) => (u.display_name.clone(), color_for(&u.public_key), u.public_key.to_hex()),
+                    None => ("Alguém".to_string(), crate::util::rgb(0x565f89), String::new()),
                 }
             };
+            let (volume, local_muted) = if mine { (1.0, false) } else { prefs.get(&key) };
             VoiceParticipant {
+                id: v.user_id as i32,
+                forced: v.forced,
+                volume,
+                local_muted,
+                can_moderate: owner && !mine,
                 initials: initials(&name).into(),
                 name: name.into(),
                 color,

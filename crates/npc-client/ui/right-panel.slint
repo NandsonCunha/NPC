@@ -1,6 +1,170 @@
 import { Theme, Status } from "theme.slint";
 import { AppState } from "state.slint";
-import { Avatar, Icon, IconButton, NavItem, SectionTitle } from "components.slint";
+import { Avatar, Icon, IconButton, NavItem, SectionTitle, VolumeSlider, VoiceParticipant } from "components.slint";
+
+// Menu de áudio de uma pessoa na call (⋮): volume e silenciar só para mim; admin muta/desconecta
+component PeerMenu inherits Rectangle {
+    in property <VoiceParticipant> p;
+    callback done();
+
+    border-radius: 10px;
+    background: Theme.panel;
+    border-width: 1px;
+    border-color: Theme.border;
+    drop-shadow-blur: 16px;
+    drop-shadow-color: #00000050;
+    VerticalLayout {
+        padding: 10px;
+        spacing: 6px;
+        Text { text: p.name; color: Theme.text; font-weight: 700; overflow: elide; }
+        HorizontalLayout {
+            Text { text: "Volume (só para você)"; color: Theme.text-faint; font-size: Theme.font-small; horizontal-stretch: 1; }
+            Text {
+                text: p.local-muted ? "silenciado" : round(p.volume * 100) + "%";
+                color: p.volume > 1 ? Theme.warning : Theme.text-muted;
+                font-size: Theme.font-small;
+                font-weight: 600;
+            }
+        }
+        VolumeSlider {
+            value: p.volume;
+            changed(v) => { AppState.set-peer-volume(p.id, v); }
+        }
+        NavItem {
+            label: p.local-muted ? "Ouvir de novo" : "Silenciar para mim";
+            icon: p.local-muted ? @image-url("icons/volume.svg") : @image-url("icons/volume-x.svg");
+            has-icon: true;
+            clicked => { AppState.toggle-peer-local-mute(p.id); }
+        }
+        if p.can-moderate: Rectangle { height: 1px; background: Theme.border; }
+        if p.can-moderate: Text { text: "Admin"; color: Theme.text-faint; font-size: Theme.font-small; }
+        if p.can-moderate: NavItem {
+            label: p.forced ? "Tirar o mudo" : "Mutar na call";
+            icon: p.forced ? @image-url("icons/mic.svg") : @image-url("icons/mic-off.svg");
+            has-icon: true;
+            clicked => { AppState.force-mute-peer(p.id, !p.forced); root.done(); }
+        }
+        if p.can-moderate: NavItem {
+            label: "Desconectar da call";
+            icon: @image-url("icons/phone-off.svg");
+            has-icon: true;
+            danger: true;
+            clicked => { AppState.disconnect-peer(p.id); root.done(); }
+        }
+    }
+}
+
+// Um quadrado da call
+component Tile inherits Rectangle {
+    in property <VoiceParticipant> p;
+    property <bool> talking: p.speaking && !p.muted && !p.forced && !p.local-muted;
+
+    border-radius: 12px;
+    background: Theme.elevated;
+    border-width: talking ? 3px : 0px;
+    border-color: Theme.success;
+    animate border-width { duration: 100ms; }
+
+    hover := TouchArea { }
+
+    Avatar {
+        initials: p.initials;
+        tint: p.color;
+        size: min(parent.width, parent.height) * 0.42;
+        y: (parent.height - self.height) / 2 - 10px;
+        opacity: p.local-muted ? 0.45 : 1;
+    }
+    HorizontalLayout {
+        y: parent.height - 32px;
+        height: 26px;
+        padding-left: 8px;
+        padding-right: 4px;
+        spacing: 4px;
+        Text {
+            text: p.me ? p.name + " (você)" : p.name;
+            font-size: 12px;
+            font-weight: 600;
+            color: Theme.text;
+            overflow: elide;
+            vertical-alignment: center;
+            horizontal-stretch: 1;
+        }
+        if p.muted || p.forced: Icon {
+            y: (parent.height - self.height) / 2;
+            source: @image-url("icons/mic-off.svg");
+            width: 14px;
+            height: 14px;
+            tint: p.forced ? Theme.warning : Theme.danger;
+        }
+        if p.local-muted: Icon {
+            y: (parent.height - self.height) / 2;
+            source: @image-url("icons/volume-x.svg");
+            width: 14px;
+            height: 14px;
+            tint: Theme.text-faint;
+        }
+        if !p.me: IconButton {
+            y: (parent.height - self.height) / 2;
+            size: 24px;
+            icon: @image-url("icons/more-vertical.svg");
+            tooltip: "Áudio";
+            opacity: hover.has-hover || menu-open ? 1 : 0.55;
+            clicked => { menu.show(); }
+        }
+    }
+    property <bool> menu-open: false;
+    menu := PopupWindow {
+        x: parent.width - 236px;
+        y: parent.height - 6px;
+        width: 240px;
+        close-policy: close-on-click-outside;
+        PeerMenu {
+            p: root.p;
+            done => { menu.close(); }
+        }
+    }
+}
+
+// Botões da call (mutar, ensurdecer, tela, sair)
+component CallControls inherits Rectangle {
+    in property <length> button: 40px;
+    in property <bool> compact: false;
+    height: button + 24px;
+    border-radius: 14px;
+    background: Theme.sidebar;
+    HorizontalLayout {
+        alignment: center;
+        spacing: compact ? 8px : 12px;
+        padding: 12px;
+        IconButton {
+            size: button;
+            icon: AppState.muted || AppState.force-muted ? @image-url("icons/mic-off.svg") : @image-url("icons/mic.svg");
+            toggled: AppState.muted || AppState.force-muted;
+            tooltip: AppState.force-muted ? "Um admin mutou você" : AppState.muted ? "Ativar microfone" : "Mutar";
+            clicked => { AppState.toggle-mute(); }
+        }
+        IconButton {
+            size: button;
+            icon: AppState.deafened ? @image-url("icons/headphones-off.svg") : @image-url("icons/headphones.svg");
+            toggled: AppState.deafened;
+            tooltip: AppState.deafened ? "Ativar áudio" : "Ensurdecer";
+            clicked => { AppState.toggle-deafen(); }
+        }
+        if !compact: IconButton {
+            size: button;
+            icon: @image-url("icons/monitor.svg");
+            tooltip: AppState.sharing ? "Parar de compartilhar" : "Compartilhar tela";
+            clicked => { AppState.toggle-share(); }
+        }
+        IconButton {
+            size: button;
+            icon: @image-url("icons/phone-off.svg");
+            danger: true;
+            tooltip: "Sair da chamada";
+            clicked => { AppState.leave-voice(); }
+        }
+    }
+}
 
 // Painel de chamada (layout 2): tiles dos participantes + "opções de call"
 component VoicePanel inherits VerticalLayout {
@@ -11,94 +175,117 @@ component VoicePanel inherits VerticalLayout {
         spacing: 8px;
         Icon { y: (parent.height - self.height) / 2; source: @image-url("icons/volume.svg"); tint: Theme.success; }
         VerticalLayout {
-            Text { text: AppState.voice-channel-name; font-size: 16px; font-weight: 700; color: Theme.text; }
-            Text { text: "Voz conectada · pelo servidor"; font-size: Theme.font-small; color: Theme.success; }
+            horizontal-stretch: 1;
+            Text { text: AppState.voice-channel-name; font-size: 16px; font-weight: 700; color: Theme.text; overflow: elide; }
+            Text {
+                text: AppState.participants.length + (AppState.participants.length == 1 ? " pessoa" : " pessoas") + " · pelo servidor";
+                font-size: Theme.font-small;
+                color: Theme.success;
+            }
+        }
+        IconButton {
+            y: (parent.height - self.height) / 2;
+            size: 34px;
+            icon: @image-url("icons/minimize.svg");
+            tooltip: "Minimizar a call";
+            clicked => { AppState.call-minimized = true; }
         }
     }
 
-    // Grade 2 colunas de tiles
+    // Grade de 3 colunas (cabe uma call de 9–10 pessoas com pouca rolagem)
     grid := Flickable {
         vertical-stretch: 1;
-        property <length> gap: 14px;
-        property <length> tile-w: (self.width - gap) / 2;
+        property <int> cols: 3;
+        property <length> gap: 10px;
+        property <length> tile-w: (self.width - (cols - 1) * gap) / cols;
         property <length> tile-h: tile-w * 1.05;
-        content-height: ceil(AppState.participants.length / 2) * (tile-h + gap);
+        content-height: ceil(AppState.participants.length / cols) * (tile-h + gap);
 
-        for p[i] in AppState.participants: Rectangle {
-            x: mod(i, 2) * (grid.tile-w + grid.gap);
-            y: floor(i / 2) * (grid.tile-h + grid.gap);
+        for p[i] in AppState.participants: Tile {
+            x: mod(i, grid.cols) * (grid.tile-w + grid.gap);
+            y: floor(i / grid.cols) * (grid.tile-h + grid.gap);
             width: grid.tile-w;
             height: grid.tile-h;
-            border-radius: 12px;
-            background: Theme.elevated;
-            border-width: p.speaking && !p.muted ? 3px : 0px;
-            border-color: Theme.success;
-            animate border-width { duration: 100ms; }
-
-            Avatar {
-                initials: p.initials;
-                tint: p.color;
-                size: min(parent.width, parent.height) * 0.42;
-                y: (parent.height - self.height) / 2 - 10px;
-            }
-            HorizontalLayout {
-                y: parent.height - 34px;
-                height: 26px;
-                padding-left: 10px;
-                padding-right: 10px;
-                spacing: 6px;
-                Text {
-                    text: p.me ? p.name + " (você)" : p.name;
-                    font-size: 13px;
-                    font-weight: 600;
-                    color: Theme.text;
-                    overflow: elide;
-                    vertical-alignment: center;
-                    horizontal-stretch: 1;
-                }
-                if p.muted: Icon {
-                    y: (parent.height - self.height) / 2;
-                    source: @image-url("icons/mic-off.svg");
-                    width: 16px;
-                    height: 16px;
-                    tint: Theme.danger;
-                }
-            }
+            p: p;
         }
     }
 
-    // Opções de call
-    Rectangle {
-        height: 64px;
-        border-radius: 14px;
-        background: Theme.sidebar;
+    CallControls { }
+}
+
+// Call minimizada: janelinha no canto com quem está na call
+export component MiniCall inherits Rectangle {
+    property <int> max-shown: 7;
+    height: 150px;
+    border-radius: 14px;
+    background: Theme.panel;
+    border-width: 1px;
+    border-color: Theme.border;
+    drop-shadow-blur: 20px;
+    drop-shadow-color: #00000070;
+
+    TouchArea { }   // não deixa clicar no que está atrás
+    VerticalLayout {
+        padding: 10px;
+        spacing: 8px;
         HorizontalLayout {
-            alignment: center;
-            spacing: 12px;
-            padding: 10px;
-            IconButton {
-                icon: AppState.muted ? @image-url("icons/mic-off.svg") : @image-url("icons/mic.svg");
-                toggled: AppState.muted;
-                tooltip: AppState.muted ? "Ativar microfone" : "Mutar";
-                clicked => { AppState.toggle-mute(); }
+            spacing: 6px;
+            Icon { y: (parent.height - self.height) / 2; source: @image-url("icons/volume.svg"); tint: Theme.success; width: 16px; height: 16px; }
+            Text {
+                text: AppState.voice-channel-name;
+                color: Theme.text;
+                font-weight: 700;
+                font-size: 13px;
+                overflow: elide;
+                vertical-alignment: center;
+                horizontal-stretch: 1;
             }
             IconButton {
-                icon: AppState.deafened ? @image-url("icons/headphones-off.svg") : @image-url("icons/headphones.svg");
-                toggled: AppState.deafened;
-                tooltip: AppState.deafened ? "Ativar áudio" : "Ensurdecer";
-                clicked => { AppState.toggle-deafen(); }
+                y: (parent.height - self.height) / 2;
+                size: 28px;
+                icon: @image-url("icons/maximize.svg");
+                tooltip: "Abrir a call";
+                clicked => {
+                    AppState.open-server(AppState.voice-server);
+                    AppState.call-minimized = false;
+                }
             }
-            IconButton {
-                icon: @image-url("icons/monitor.svg");
-                tooltip: AppState.sharing ? "Parar de compartilhar" : "Compartilhar tela";
-                clicked => { AppState.toggle-share(); }
+        }
+        // Quem está na call (bolinha verde = falando)
+        HorizontalLayout {
+            spacing: 6px;
+            alignment: start;
+            height: 30px;
+            for p[i] in AppState.participants: Rectangle {
+                width: i < max-shown ? 30px : 0px;
+                visible: i < max-shown;
+                Avatar {
+                    initials: p.initials;
+                    tint: p.color;
+                    size: 28px;
+                    ring: p.speaking && !p.muted && !p.forced && !p.local-muted;
+                    opacity: p.local-muted ? 0.45 : 1;
+                }
+                if p.muted || p.forced: Rectangle {
+                    x: parent.width - 12px;
+                    y: parent.height - 12px;
+                    width: 14px;
+                    height: 14px;
+                    border-radius: 7px;
+                    background: Theme.panel;
+                    Icon { source: @image-url("icons/mic-off.svg"); width: 10px; height: 10px; tint: Theme.danger; }
+                }
             }
-            IconButton {
-                icon: @image-url("icons/phone-off.svg");
-                danger: true;
-                tooltip: "Sair da chamada";
-                clicked => { AppState.leave-voice(); }
+            if AppState.participants.length > max-shown: Text {
+                text: "+" + (AppState.participants.length - max-shown);
+                color: Theme.text-muted;
+                font-weight: 600;
+                vertical-alignment: center;
             }
+        }
+        CallControls {
+            button: 32px;
+            compact: true;
         }
     }
 }
@@ -277,10 +464,13 @@ component MembersPanel inherits VerticalLayout {
         danger: true;
         clicked => { AppState.dialog = "delete-server"; }
     }
+    // Espaço para a janelinha da call minimizada não cobrir as opções
+    if AppState.voice-channel >= 0: Rectangle { height: 162px; }
 }
 
 export component RightPanel inherits Rectangle {
     background: Theme.panel;
-    if AppState.voice-channel >= 0 && AppState.voice-server == AppState.current-server: VoicePanel { }
-    if !(AppState.voice-channel >= 0 && AppState.voice-server == AppState.current-server): MembersPanel { }
+    property <bool> call-here: AppState.voice-channel >= 0 && AppState.voice-server == AppState.current-server && !AppState.call-minimized;
+    if call-here: VoicePanel { }
+    if !call-here: MembersPanel { }
 }

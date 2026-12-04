@@ -22,10 +22,8 @@ pub struct PeerStream {
     packets: HashMap<u16, Vec<u8>>,
     next: Option<u16>,
     missing: u32,
-    /// Nível do último quadro tocado (para a bolinha de "falando").
+    /// Nível do último quadro tocado (para a bolinha de "falando"), antes do volume.
     pub level: f32,
-    /// Volume desta pessoa (1.0 = normal).
-    pub volume: f32,
 }
 
 impl PeerStream {
@@ -36,7 +34,6 @@ impl PeerStream {
             next: None,
             missing: 0,
             level: 0.0,
-            volume: 1.0,
         })
     }
 
@@ -93,9 +90,6 @@ impl PeerStream {
         self.next = Some(n.wrapping_add(1));
         if !ok {
             out.fill(0.0);
-        }
-        if self.volume != 1.0 {
-            out.iter_mut().for_each(|s| *s *= self.volume);
         }
         self.level = rms(out);
         true

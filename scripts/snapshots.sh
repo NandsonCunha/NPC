@@ -26,6 +26,8 @@ shots=(
   "criar-servidor:create,dark"
   "convidar:server,invite,dark"
   "editando:server,edit,dark"
+  "call-minimizada:server,voice,minimize,dark"
+  "call-no-inicio:server,voice,home,dark"
 )
 
 for s in "${shots[@]}"; do
