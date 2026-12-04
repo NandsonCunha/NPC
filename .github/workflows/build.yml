@@ -1,10 +1,14 @@
 # Compila o NPC para Windows e Linux a cada envio.
 # Os executáveis ficam em Actions → (execução) → Artifacts.
+#
+# Versão nova: `git tag v0.2.0 && git push origin v0.2.0`. Além de compilar,
+# cria a página em Releases com os executáveis anexados.
 name: Build
 
 on:
   push:
     branches: [main, dev]
+    tags: ["v*"]
   workflow_dispatch:
 
 permissions:
@@ -115,3 +119,40 @@ jobs:
 
       - name: Testes
         run: cargo test --workspace
+
+  release:
+    # Só quando o envio é uma tag de versão, e só se Windows e Linux deram certo
+    if: startsWith(github.ref, 'refs/tags/v')
+    needs: [windows, linux]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: art
+
+      - name: Preparar arquivos
+        run: |
+          mkdir out
+          cp art/NPC-windows/NPC.exe out/NPC-windows-x86_64.exe
+          (cd art/NPC-windows && zip -q -r ../../out/NPC-windows-x86_64.zip .)
+          cp art/NPC-linux-AppImage/NPC-x86_64.AppImage out/NPC-linux-x86_64.AppImage
+          cp art/NPC-linux-tar/NPC-linux-x86_64.tar.gz out/
+          ls -la out
+
+      - uses: softprops/action-gh-release@v2
+        with:
+          name: NPC ${{ github.ref_name }}
+          files: out/*
+          generate_release_notes: true
+          body: |
+            ## Baixar
+
+            | Sistema | Arquivo |
+            |---|---|
+            | **Windows** | `NPC-windows-x86_64.exe` (se o Windows avisar, clique em *Mais informações → Executar assim mesmo*) |
+            | **Linux** | `NPC-linux-x86_64.AppImage` (marque como executável e abra com dois cliques) |
+            | Linux sem FUSE | `NPC-linux-x86_64.tar.gz` |
+
+            O `.zip` do Windows também traz o `npc-host.exe` (servidor pelo terminal, opcional).
