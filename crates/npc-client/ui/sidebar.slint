@@ -74,13 +74,31 @@ component ServerList inherits VerticalLayout {
 // Canais do servidor (layouts 2 e 3)
 component ChannelList inherits VerticalLayout {
     spacing: 2px;
-    Text {
-        text: AppState.servers[AppState.current-server].name;
-        font-size: Theme.font-title;
-        font-weight: 700;
-        color: Theme.teal;
-        overflow: elide;
+    // Foto (ou iniciais) do servidor com o nome ao lado
+    HorizontalLayout {
+        spacing: 12px;
+        Avatar {
+            y: (parent.height - self.height) / 2;
+            size: 44px;
+            square: true;
+            initials: AppState.servers[AppState.current-server].initials;
+            tint: AppState.servers[AppState.current-server].color;
+            picture: AppState.servers[AppState.current-server].icon;
+            has-picture: AppState.servers[AppState.current-server].has-icon;
+        }
+        VerticalLayout {
+            alignment: center;
+            horizontal-stretch: 1;
+            Text {
+                text: AppState.servers[AppState.current-server].name;
+                font-size: Theme.font-title;
+                font-weight: 700;
+                color: Theme.teal;
+                overflow: elide;
+            }
+        }
     }
+    if AppState.servers[AppState.current-server].description != "": Rectangle { height: 8px; }
     Text {
         text: AppState.servers[AppState.current-server].description;
         color: Theme.text-muted;

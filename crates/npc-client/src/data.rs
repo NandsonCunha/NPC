@@ -6,7 +6,7 @@ use std::path::{Path, PathBuf};
 use npc_common::Invite;
 use npc_common::identity::{data_dir, write_private};
 use npc_common::protocol::{
-    Channel, ChannelKind, ClientMsg, Message, ServerInfo, ServerMsg, User, VoiceMember, Welcome, perm,
+    Channel, ChannelKind, ClientMsg, Message, ServerInfo, ServerMsg, User, VoiceMember, Welcome,
 };
 use serde::{Deserialize, Serialize};
 use tokio::sync::mpsc::UnboundedSender;
@@ -89,6 +89,8 @@ pub struct ServerConn {
     pub hosted: Option<PathBuf>,
     /// Quem está em canais de voz agora.
     pub voice: Vec<VoiceMember>,
+    /// Silenciado por mim (só neste app).
+    pub muted: bool,
     /// Canal de voz da conexão (pacotes de áudio).
     pub voice_link: Option<crate::net::VoiceLink>,
     /// Mudou desde o último salvamento do cache.
@@ -105,6 +107,7 @@ impl ServerConn {
             name,
             description: String::new(),
             info: ServerInfo::default(),
+            muted: false,
             status: ConnStatus::Connecting,
             me: None,
             channels: vec![],
@@ -145,11 +148,6 @@ impl ServerConn {
         let (Some(me), Some(t)) = (self.me.as_ref(), self.member(target)) else { return false };
         let me = self.members.iter().find(|m| m.id == me.id).unwrap_or(me);
         self.can(need) && npc_common::protocol::can_moderate(me, t, &self.info)
-    }
-
-    /// Posso abrir as configurações do servidor?
-    pub fn can_open_settings(&self) -> bool {
-        self.i_am_owner() || self.can(perm::MANAGE_SERVER | perm::MANAGE_CHANNELS)
     }
 
     pub fn online(&self) -> bool {
@@ -410,6 +408,9 @@ pub struct SavedServer {
     /// Pasta do host, se o servidor roda neste app.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub host_dir: Option<PathBuf>,
+    /// Silenciado: sem bolinha de "não lido" (e, quando existirem, sem notificações).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub muted: bool,
 }
 
 /// Um arquivo por conta: `servers-<usuário>.json`.
@@ -483,7 +484,12 @@ pub fn save_servers(username: &str, data: &AppData) -> anyhow::Result<()> {
         .servers
         .iter()
         .filter(|s| !s.joining && !matches!(s.status, ConnStatus::Failed(_)))
-        .map(|s| SavedServer { invite: s.invite.to_string(), name: s.name.clone(), host_dir: s.hosted.clone() })
+        .map(|s| SavedServer {
+            invite: s.invite.to_string(),
+            name: s.name.clone(),
+            host_dir: s.hosted.clone(),
+            muted: s.muted,
+        })
         .collect();
     write_private(&servers_path(username), serde_json::to_string_pretty(&list)?.as_bytes())
 }

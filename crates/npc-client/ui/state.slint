@@ -27,12 +27,13 @@ export global AppState {
     in property <bool> server-owner: false;          // sou o dono do servidor aberto
     // O que eu posso fazer no servidor aberto (pelos meus cargos)
     in property <bool> can-ban: false;
-    in property <bool> can-settings: false;          // abre "Configurações do servidor"
+    in property <bool> can-invite: false;            // "Convidar pessoas"
+    in property <bool> server-muted: false;          // silenciei este servidor (só para mim)
     in property <bool> can-manage-server: false;     // geral, ícone, convites
     in property <bool> can-manage-channels: false;
 
     // Configurações do servidor (página "settings")
-    in-out property <string> settings-tab: "geral";  // geral | canais | cargos | convites | hospedagem
+    in-out property <string> settings-tab: "voce";   // voce | geral | canais | cargos | convites | banidos | hospedagem
     in-out property <string> settings-name;
     in-out property <string> settings-description;
     in-out property <bool> settings-locked: false;
@@ -76,7 +77,6 @@ export global AppState {
     in-out property <bool> deafened: false;
     in-out property <bool> sharing: false;
     in-out property <bool> call-minimized: false;    // call aberta, mas só a janelinha no canto
-    in-out property <bool> options-open: false;      // seção "Opções" do servidor aberta
     in property <bool> force-muted: false;           // um admin me mutou na call
 
     // Eu (perfil)
@@ -137,6 +137,8 @@ export global AppState {
     callback delete-role(int);
     callback set-member-role(int, int, bool);        // membro, cargo, tem?
     callback list-invites();
+    callback set-everyone-invite(bool);              // salva na hora
+    callback toggle-server-mute();
     callback revoke-invite(string);
     callback toggle-host-pause();
     callback export-backup();

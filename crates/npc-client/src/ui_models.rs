@@ -57,7 +57,7 @@ fn server_item(s: &ServerConn) -> ServerItem {
         initials: initials(&s.name).into(),
         color: color_for(&npc_common::PublicKey(s.invite.fingerprint)),
         online: s.members.iter().filter(|m| m.online).count() as i32,
-        unread: s.any_unread(),
+        unread: !s.muted && s.any_unread(),
         status: s.status.key().into(),
         has_icon: s.info.icon.is_some(),
         icon: server_icon(s).unwrap_or_default(),
@@ -230,8 +230,10 @@ pub fn refresh(ui: &AppWindow, data: &AppData, me: &Me) {
     app.set_members(model(member_items(s, me)));
     app.set_server_hosted(s.hosted.is_some());
     app.set_server_owner(s.i_am_owner());
+    app.set_server_muted(s.muted);
+    app.set_can_invite(s.can(perm::INVITE));
     app.set_can_ban(s.can(perm::BAN));
-    app.set_can_settings(s.can_open_settings() || s.hosted.is_some());
+
     app.set_can_manage_server(s.can(perm::MANAGE_SERVER));
     app.set_can_manage_channels(s.can(perm::MANAGE_CHANNELS));
     app.set_server_has_icon(s.info.icon.is_some());

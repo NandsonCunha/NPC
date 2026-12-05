@@ -92,7 +92,25 @@ fn server(
         }
         s.apply(NetEvent::Msg(ServerMsg::History { channel_id, messages, has_more: false }));
     }
+    if name == "Os Brabos" {
+        s.info.icon = Some(demo_icon());
+    }
     data.servers.push(s);
+}
+
+/// Ícone de exemplo (degradê com um losango), para mostrar servidores com foto.
+fn demo_icon() -> Vec<u8> {
+    let img = image::RgbaImage::from_fn(128, 128, |x, y| {
+        let d = (x as i32 - 64).abs() + (y as i32 - 64).abs();
+        if d < 34 {
+            image::Rgba([255, 255, 255, 235])
+        } else {
+            image::Rgba([(122 + x / 2) as u8, (90 + y / 3) as u8, 247, 255])
+        }
+    });
+    let mut out = std::io::Cursor::new(Vec::new());
+    image::DynamicImage::ImageRgba8(img).write_to(&mut out, image::ImageFormat::Png).expect("png");
+    out.into_inner()
 }
 
 pub fn build(my_name: &str) -> AppData {

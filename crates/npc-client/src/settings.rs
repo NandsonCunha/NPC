@@ -41,10 +41,8 @@ fn first_tab(s: &ServerConn) -> &'static str {
         "geral"
     } else if s.can(perm::MANAGE_CHANNELS) {
         "canais"
-    } else if s.i_am_owner() {
-        "cargos"
     } else {
-        "hospedagem"
+        "voce"
     }
 }
 
@@ -293,6 +291,42 @@ pub fn install(ui: &AppWindow, ctx: &Rc<RefCell<Ctx>>) {
         move || {
             ui.unwrap().global::<AppState>().set_invites_loading(true);
             send(ClientMsg::ListInvites);
+        }
+    });
+    app.on_set_everyone_invite({
+        let (ui, ctx, send) = (ui.as_weak(), ctx.clone(), send.clone());
+        move |on| {
+            let ui = ui.unwrap();
+            let msg = {
+                let mut c = ctx.borrow_mut();
+                let Some(idx) = current(&ui, &mut c) else { return };
+                // Muda só isto: o resto vai como está no servidor
+                let i = &c.data.servers[idx].info;
+                ClientMsg::UpdateServer {
+                    name: i.name.clone(),
+                    description: i.description.clone(),
+                    locked: i.locked,
+                    everyone_can_invite: on,
+                    retention_days: i.retention_days,
+                }
+            };
+            ui.global::<AppState>().set_settings_everyone_invite(on);
+            send(msg);
+        }
+    });
+    app.on_toggle_server_mute({
+        let (ui, ctx) = (ui.as_weak(), ctx.clone());
+        move || {
+            let ui = ui.unwrap();
+            let mut c = ctx.borrow_mut();
+            let Some(idx) = current(&ui, &mut c) else { return };
+            let s = &mut c.data.servers[idx];
+            s.muted = !s.muted;
+            let muted = s.muted;
+            c.save_list();
+            ui.global::<AppState>()
+                .set_toast(if muted { "Servidor silenciado" } else { "Servidor não está mais silenciado" }.into());
+            redraw(&ui, &c);
         }
     });
     app.on_revoke_invite({

@@ -239,35 +239,6 @@ component Dialog inherits Rectangle {
                 }
             }
 
-            if AppState.dialog == "bans": VerticalLayout {
-                spacing: 12px;
-                Text { text: "Banidos"; font-size: Theme.font-large; font-weight: 700; color: Theme.text; }
-                if AppState.bans-loading: Text { text: "Carregando..."; color: Theme.text-muted; }
-                if !AppState.bans-loading && AppState.bans.length == 0: Text {
-                    text: "Ninguém banido neste servidor.";
-                    color: Theme.text-muted;
-                }
-                for b in AppState.bans: HorizontalLayout {
-                    spacing: 10px;
-                    VerticalLayout {
-                        alignment: center;
-                        horizontal-stretch: 1;
-                        Text { text: b.name; color: Theme.text; font-weight: 600; overflow: elide; }
-                        Text {
-                            text: b.date + (b.reason != "" ? " · " + b.reason : "");
-                            color: Theme.text-faint;
-                            font-size: Theme.font-small;
-                            overflow: elide;
-                        }
-                    }
-                    Button { text: "Desbanir"; clicked => { AppState.unban(b.key); } }
-                }
-                HorizontalLayout {
-                    alignment: end;
-                    Button { text: "Fechar"; clicked => { AppState.dialog = ""; } }
-                }
-            }
-
             if AppState.dialog == "delete-server": VerticalLayout {
                 spacing: 12px;
                 Text { text: "Apagar o servidor?"; font-size: Theme.font-large; font-weight: 700; color: Theme.text; }
@@ -282,6 +253,23 @@ component Dialog inherits Rectangle {
                     spacing: 10px;
                     Button { text: "Cancelar"; clicked => { AppState.dialog = ""; } }
                     Button { text: "Apagar servidor"; danger: true; clicked => { AppState.delete-server(); } }
+                }
+            }
+
+            if AppState.dialog == "leave-server": VerticalLayout {
+                spacing: 12px;
+                Text { text: "Sair de " + AppState.servers[AppState.current-server].name + "?"; font-size: Theme.font-large; font-weight: 700; color: Theme.text; wrap: word-wrap; height: self.preferred-height; }
+                Text {
+                    text: "Para voltar, você vai precisar de um convite novo.";
+                    color: Theme.text-muted;
+                    wrap: word-wrap;
+                    height: self.preferred-height;
+                }
+                HorizontalLayout {
+                    alignment: end;
+                    spacing: 10px;
+                    Button { text: "Cancelar"; clicked => { AppState.dialog = ""; } }
+                    Button { text: "Sair do servidor"; danger: true; clicked => { AppState.dialog = ""; AppState.leave-server(); } }
                 }
             }
 

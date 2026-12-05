@@ -31,7 +31,9 @@ shots=(
   "config-geral:server,settings,dark"
   "config-canais:server,settings,tab-canais,dark"
   "config-cargos:server,settings,tab-cargos,dark"
-  "membros-opcoes:server,options,dark"
+  "config-voce:server,settings,tab-voce,dark"
+  "config-convites:server,settings,tab-convites,dark"
+  "config-membro:server2,settings,dark"
 )
 
 for s in "${shots[@]}"; do

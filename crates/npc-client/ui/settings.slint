@@ -203,6 +203,13 @@ export component SettingsPage inherits Rectangle {
             Rectangle { height: 12px; }
             SectionTitle { text: "CONFIGURAÇÕES"; }
             Rectangle { height: 4px; }
+            NavItem {
+                label: "Você";
+                icon: @image-url("icons/bell-off.svg");
+                has-icon: true;
+                active: AppState.settings-tab == "voce";
+                clicked => { AppState.settings-tab = "voce"; }
+            }
             if AppState.can-manage-server: NavItem {
                 label: "Geral";
                 icon: @image-url("icons/settings.svg");
@@ -231,6 +238,13 @@ export component SettingsPage inherits Rectangle {
                 active: AppState.settings-tab == "convites";
                 clicked => { AppState.settings-tab = "convites"; AppState.list-invites(); }
             }
+            if AppState.can-ban: NavItem {
+                label: "Banidos";
+                icon: @image-url("icons/ban.svg");
+                has-icon: true;
+                active: AppState.settings-tab == "banidos";
+                clicked => { AppState.settings-tab = "banidos"; AppState.open-bans(); }
+            }
             if AppState.server-hosted && AppState.server-owner: NavItem {
                 label: "Hospedagem";
                 icon: @image-url("icons/monitor.svg");
@@ -256,6 +270,37 @@ export component SettingsPage inherits Rectangle {
                     font-weight: 700;
                     color: Theme.teal;
                     overflow: elide;
+                }
+
+                // ---------- Você (todo mundo vê) ----------
+                if AppState.settings-tab == "voce": VerticalLayout {
+                    spacing: 16px;
+                    max-width: 720px;
+                    Card {
+                        title: "Só para você";
+                        subtitle: "Estas opções valem só neste computador e não mudam nada para os outros membros.";
+                        Row {
+                            label: "Silenciar servidor";
+                            hint: "Sem a bolinha de mensagem nova na lista de servidores.";
+                            Switch {
+                                y: (parent.height - self.height) / 2;
+                                checked: AppState.server-muted;
+                                toggled => { AppState.toggle-server-mute(); }
+                            }
+                        }
+                    }
+                    if !AppState.server-hosted: Card {
+                        title: "Sair do servidor";
+                        subtitle: "Você some da lista de membros. Para voltar, precisa de um convite novo. Suas mensagens antigas continuam lá.";
+                        HorizontalLayout {
+                            alignment: start;
+                            Button {
+                                text: "Sair do servidor";
+                                danger: true;
+                                clicked => { AppState.dialog = "leave-server"; }
+                            }
+                        }
+                    }
                 }
 
                 // ---------- Geral ----------
@@ -311,14 +356,6 @@ export component SettingsPage inherits Rectangle {
                             Switch {
                                 y: (parent.height - self.height) / 2;
                                 checked <=> AppState.settings-locked;
-                            }
-                        }
-                        Row {
-                            label: "Todos podem convidar";
-                            hint: "Desligado: só o dono e os cargos com a permissão \"Convidar pessoas\".";
-                            Switch {
-                                y: (parent.height - self.height) / 2;
-                                checked <=> AppState.settings-everyone-invite;
                             }
                         }
                     }
@@ -399,6 +436,18 @@ export component SettingsPage inherits Rectangle {
                     spacing: 16px;
                     max-width: 720px;
                     Card {
+                        title: "Quem pode convidar";
+                        Row {
+                            label: "Todos os membros podem convidar";
+                            hint: "Desligado: só o dono e quem tem um cargo com a permissão \"Convidar pessoas\" (veja em Cargos). Os outros nem veem o botão \"Convidar pessoas\".";
+                            Switch {
+                                y: (parent.height - self.height) / 2;
+                                checked: AppState.settings-everyone-invite;
+                                toggled(on) => { AppState.set-everyone-invite(on); }
+                            }
+                        }
+                    }
+                    Card {
                         title: "Convites ativos";
                         subtitle: "Convites que ainda funcionam. Cancelar não tira quem já entrou.";
                         if AppState.invites-loading: Text { text: "Carregando..."; color: Theme.text-faint; }
@@ -440,6 +489,47 @@ export component SettingsPage inherits Rectangle {
                     }
                 }
 
+                // ---------- Banidos ----------
+                if AppState.settings-tab == "banidos": VerticalLayout {
+                    spacing: 16px;
+                    max-width: 720px;
+                    Card {
+                        title: "Banidos";
+                        subtitle: "Quem foi banido não volta nem com convite novo, até ser desbanido.";
+                        if AppState.bans-loading: Text { text: "Carregando..."; color: Theme.text-faint; }
+                        if !AppState.bans-loading && AppState.bans.length == 0: Text {
+                            text: "Ninguém banido neste servidor.";
+                            color: Theme.text-faint;
+                        }
+                        for b in AppState.bans: Rectangle {
+                            height: 54px;
+                            border-radius: 8px;
+                            background: Theme.elevated;
+                            HorizontalLayout {
+                                padding-left: 12px;
+                                padding-right: 8px;
+                                spacing: 12px;
+                                VerticalLayout {
+                                    alignment: center;
+                                    horizontal-stretch: 1;
+                                    Text { text: b.name; color: Theme.text; font-weight: 600; overflow: elide; }
+                                    Text {
+                                        text: b.date + (b.reason != "" ? " · " + b.reason : "");
+                                        color: Theme.text-faint;
+                                        font-size: Theme.font-small;
+                                        overflow: elide;
+                                    }
+                                }
+                                Button {
+                                    y: (parent.height - self.height) / 2;
+                                    text: "Desbanir";
+                                    clicked => { AppState.unban(b.key); }
+                                }
+                            }
+                        }
+                    }
+                }
+
                 // ---------- Hospedagem ----------
                 if AppState.settings-tab == "hospedagem": VerticalLayout {
                     spacing: 16px;
@@ -474,6 +564,18 @@ export component SettingsPage inherits Rectangle {
                             color: Theme.text-faint;
                             font-size: Theme.font-small;
                             wrap: word-wrap;
+                        }
+                    }
+                    Card {
+                        title: "Apagar servidor";
+                        subtitle: "Desliga o servidor e apaga deste computador todas as mensagens, canais, cargos e convites. Ninguém mais consegue entrar. Isso não pode ser desfeito (a não ser que você tenha um backup).";
+                        HorizontalLayout {
+                            alignment: start;
+                            Button {
+                                text: "Apagar servidor...";
+                                danger: true;
+                                clicked => { AppState.dialog = "delete-server"; }
+                            }
                         }
                     }
                 }

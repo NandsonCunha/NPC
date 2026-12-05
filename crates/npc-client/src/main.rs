@@ -183,6 +183,7 @@ impl Ctx {
             }
             let mut s = ServerConn::new(id, invite, saved.name);
             s.hosted = saved.host_dir;
+            s.muted = saved.muted;
             s.load_cache(&user);
             self.data.servers.push(s);
             let idx = self.data.servers.len() - 1;
@@ -856,7 +857,6 @@ fn main() -> Result<(), slint::PlatformError> {
             let app = ui.global::<AppState>();
             app.set_bans(model(vec![]));
             app.set_bans_loading(true);
-            app.set_dialog("bans".into());
             moderate(ClientMsg::ListBans);
         }
     });
@@ -1328,6 +1328,7 @@ fn main() -> Result<(), slint::PlatformError> {
         for step in demo_steps.split(',') {
             match step.trim() {
                 "server" => app.invoke_open_server(0),
+                "server2" => app.invoke_open_server(1),
                 "voice" => {
                     let voice =
                         ctx.borrow().data.servers.first().and_then(|s| {
@@ -1339,7 +1340,6 @@ fn main() -> Result<(), slint::PlatformError> {
                 }
                 "profile" => app.invoke_open_profile(),
                 "minimize" => app.set_call_minimized(true),
-                "options" => app.set_options_open(true),
                 "settings" => app.invoke_open_settings(),
                 t if t.starts_with("tab-") => app.set_settings_tab(t[4..].into()),
                 "home" => app.invoke_go_home(),
