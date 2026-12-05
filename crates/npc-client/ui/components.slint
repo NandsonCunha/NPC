@@ -8,6 +8,24 @@ export struct ServerItem {
     online: int,
     unread: bool,
     status: string,          // online | connecting | offline | failed
+    icon: image,             // ícone do servidor (se tiver)
+    has-icon: bool,
+}
+
+// Cargo (configurações do servidor)
+export struct RoleItem {
+    id: int,
+    name: string,
+    color: color,
+    perms: int,              // bits de permissão (ver npc_common::protocol::perm)
+}
+
+// Convite ativo (configurações do servidor)
+export struct InviteItem {
+    code: string,
+    by: string,
+    uses: string,            // "3 / 10" ou "3 usos"
+    expires: string,         // "vence em 2 dias" ou "não vence"
 }
 
 export struct ChannelItem {
@@ -41,7 +59,13 @@ export struct MemberItem {
     status: string,    // online | idle | dnd | offline
     role: string,
     in-voice: bool,
-    can-moderate: bool,  // sou o dono e esta pessoa não é: posso silenciar/expulsar/banir
+    can-moderate: bool,  // posso fazer alguma coisa com esta pessoa (abre o menu ⋯)
+    can-mute: bool,
+    can-kick: bool,
+    can-ban: bool,
+    can-roles: bool,     // sou o dono: posso dar cargos
+    role-flags: [bool],  // tem cada cargo de AppState.roles (mesma ordem)
+    role-color: color,
     muted: bool,         // silenciada agora (só os admins sabem)
 }
 
@@ -138,19 +162,28 @@ export component Avatar inherits Rectangle {
     in property <string> status: "";        // vazio = sem bolinha
     in property <bool> square: false;
     in property <bool> ring: false;         // contorno de "falando"
+    in property <image> picture;            // foto/ícone no lugar das iniciais
+    in property <bool> has-picture: false;
     width: size;
     height: size;
 
     Rectangle {
         border-radius: square ? size * 0.28 : size / 2;
-        background: tint;
+        background: has-picture ? Theme.elevated : tint;
         border-width: ring ? max(2px, size * 0.05) : 0;
         border-color: Theme.success;
-        Text {
+        clip: has-picture;
+        if !has-picture: Text {
             text: initials;
             color: #ffffffee;
             font-size: size * 0.38;
             font-weight: 700;
+        }
+        if has-picture: Image {
+            width: parent.width;
+            height: parent.height;
+            source: picture;
+            image-fit: cover;
         }
     }
     if status != "": Rectangle {

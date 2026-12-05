@@ -16,7 +16,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::identity::PublicKey;
 
-pub const PROTOCOL_VERSION: u16 = 2;
+pub const PROTOCOL_VERSION: u16 = 3;
 pub const ALPN: &[u8] = b"npc/1";
 
 /// Porta padrão do host.
@@ -26,6 +26,34 @@ pub const MAX_FRAME_BYTES: usize = 256 * 1024;
 pub const MAX_MESSAGE_CHARS: usize = 4000;
 pub const MAX_NAME_CHARS: usize = 32;
 pub const MAX_HISTORY_PAGE: u32 = 100;
+/// Ícone do servidor: PNG de até 64 KB (o app reduz para 128×128).
+pub const MAX_ICON_BYTES: usize = 64 * 1024;
+pub const MAX_DESCRIPTION_CHARS: usize = 200;
+pub const MAX_CHANNELS: usize = 50;
+pub const MAX_ROLES: usize = 20;
+
+/// Permissões dos cargos (bits). O dono tem todas.
+pub mod perm {
+    /// Criar convites.
+    pub const INVITE: u32 = 1 << 0;
+    /// Apagar mensagens de outras pessoas.
+    pub const MANAGE_MESSAGES: u32 = 1 << 1;
+    /// Silenciar no chat (e ver as mensagens dos silenciados).
+    pub const MUTE_MEMBERS: u32 = 1 << 2;
+    pub const KICK: u32 = 1 << 3;
+    /// Banir, desbanir e ver os banidos.
+    pub const BAN: u32 = 1 << 4;
+    /// Mutar e desconectar pessoas na call.
+    pub const VOICE_MODERATE: u32 = 1 << 5;
+    /// Criar, renomear, apagar e reordenar canais.
+    pub const MANAGE_CHANNELS: u32 = 1 << 6;
+    /// Nome, ícone, trancar, convites ativos e tempo de guardar mensagens.
+    pub const MANAGE_SERVER: u32 = 1 << 7;
+    pub const ALL: u32 = (1 << 8) - 1;
+    /// Permissões que fazem de alguém "da moderação" (só o dono mexe com essas pessoas).
+    pub const STAFF: u32 =
+        MANAGE_MESSAGES | MUTE_MEMBERS | KICK | BAN | VOICE_MODERATE | MANAGE_CHANNELS | MANAGE_SERVER;
+}
 
 /// O que o cliente assina para provar que tem a chave privada.
 /// Inclui o fingerprint do certificado do host: uma assinatura feita para um
@@ -53,12 +81,65 @@ pub struct User {
     pub is_owner: bool,
     /// Silenciado até (Unix ms). Só os admins recebem; para os outros é sempre `None`.
     pub muted_until: Option<i64>,
+    /// Cargos (ids de `ServerInfo::roles`).
+    pub roles: Vec<i64>,
 }
 
-#[derive(Serialize, Deserialize, Debug, Clone, PartialEq)]
+#[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Default)]
 pub struct ServerInfo {
     pub name: String,
     pub description: String,
+    /// PNG pequeno (até `MAX_ICON_BYTES`).
+    pub icon: Option<Vec<u8>>,
+    /// Trancado: ninguém novo entra, nem com convite.
+    pub locked: bool,
+    /// Todo mundo pode convidar (senão, só cargos com `perm::INVITE`).
+    pub everyone_can_invite: bool,
+    /// Apaga mensagens mais velhas que isso. `None` = guarda para sempre.
+    pub retention_days: Option<u32>,
+    pub roles: Vec<Role>,
+}
+
+#[derive(Serialize, Deserialize, Debug, Clone, PartialEq)]
+pub struct Role {
+    pub id: i64,
+    pub name: String,
+    /// 0xRRGGBB
+    pub color: u32,
+    pub permissions: u32,
+}
+
+/// Permissões de alguém: dono = todas; senão a soma dos cargos (+ convidar, se todos podem).
+pub fn permissions_of(user: &User, server: &ServerInfo) -> u32 {
+    if user.is_owner {
+        return perm::ALL;
+    }
+    let mut p = if server.everyone_can_invite { perm::INVITE } else { 0 };
+    for r in &server.roles {
+        if user.roles.contains(&r.id) {
+            p |= r.permissions;
+        }
+    }
+    p
+}
+
+/// `actor` pode moderar `target`? Ninguém modera o dono nem a si mesmo; só o dono
+/// modera quem tem cargo de moderação.
+pub fn can_moderate(actor: &User, target: &User, server: &ServerInfo) -> bool {
+    if target.is_owner || actor.id == target.id {
+        return false;
+    }
+    actor.is_owner || permissions_of(target, server) & perm::STAFF == 0
+}
+
+#[derive(Serialize, Deserialize, Debug, Clone, PartialEq)]
+pub struct InviteInfo {
+    pub code: String,
+    pub created_by: Option<String>,
+    pub created_at: i64,
+    pub expires_at: Option<i64>,
+    pub max_uses: Option<i64>,
+    pub uses: i64,
 }
 
 #[derive(Serialize, Deserialize, Debug, Clone, PartialEq)]
@@ -269,6 +350,59 @@ pub enum ClientMsg {
         max_uses: Option<i64>,
         expires_in_hours: Option<i64>,
     },
+    /// `perm::MANAGE_SERVER`: nome, descrição, trancar, quem convida, quanto tempo guardar.
+    UpdateServer {
+        name: String,
+        description: String,
+        locked: bool,
+        everyone_can_invite: bool,
+        retention_days: Option<u32>,
+    },
+    /// `perm::MANAGE_SERVER`: PNG (até `MAX_ICON_BYTES`) ou `None` para tirar.
+    SetServerIcon {
+        png: Option<Vec<u8>>,
+    },
+    /// `perm::MANAGE_CHANNELS`
+    CreateChannel {
+        name: String,
+        kind: ChannelKind,
+    },
+    RenameChannel {
+        channel_id: i64,
+        name: String,
+    },
+    DeleteChannel {
+        channel_id: i64,
+    },
+    /// Nova ordem (todos os ids, de cima para baixo).
+    ReorderChannels {
+        ids: Vec<i64>,
+    },
+    /// Só o dono: cargos.
+    CreateRole {
+        name: String,
+        color: u32,
+        permissions: u32,
+    },
+    UpdateRole {
+        role_id: i64,
+        name: String,
+        color: u32,
+        permissions: u32,
+    },
+    DeleteRole {
+        role_id: i64,
+    },
+    /// Só o dono: cargos de um membro.
+    SetMemberRoles {
+        user_id: i64,
+        roles: Vec<i64>,
+    },
+    /// `perm::MANAGE_SERVER`: convites ativos (resposta: `Invites`).
+    ListInvites,
+    RevokeInvite {
+        code: String,
+    },
     Ping,
 }
 
@@ -316,6 +450,11 @@ pub enum ServerMsg {
     Bans(Vec<BanInfo>),
     /// Quem está em canais de voz (lista completa, a cada mudança).
     VoiceStates(Vec<VoiceMember>),
+    /// Nome, ícone, cargos ou outra configuração do servidor mudou.
+    ServerUpdated(Box<ServerInfo>),
+    /// Canais criados, renomeados, apagados ou reordenados (lista completa).
+    ChannelsUpdated(Vec<Channel>),
+    Invites(Vec<InviteInfo>),
     Pong,
 }
 
@@ -325,4 +464,43 @@ pub enum ServerMsg {
 pub struct ServerError {
     pub code: ErrorCode,
     pub message: String,
+}
+
+#[cfg(test)]
+mod perm_tests {
+    use super::*;
+
+    fn user(id: i64, owner: bool, roles: Vec<i64>) -> User {
+        User {
+            id,
+            public_key: crate::PublicKey([id as u8; 32]),
+            display_name: format!("u{id}"),
+            online: true,
+            is_owner: owner,
+            muted_until: None,
+            roles,
+        }
+    }
+
+    #[test]
+    fn permissoes_e_hierarquia() {
+        let mut s = ServerInfo { everyone_can_invite: true, ..Default::default() };
+        s.roles.push(Role { id: 1, name: "Mod".into(), color: 0, permissions: perm::KICK | perm::MUTE_MEMBERS });
+        let dono = user(1, true, vec![]);
+        let mod_ = user(2, false, vec![1]);
+        let mod2 = user(3, false, vec![1]);
+        let comum = user(4, false, vec![]);
+
+        assert_eq!(permissions_of(&dono, &s), perm::ALL);
+        assert_eq!(permissions_of(&comum, &s), perm::INVITE);
+        assert_eq!(permissions_of(&mod_, &s), perm::INVITE | perm::KICK | perm::MUTE_MEMBERS);
+        s.everyone_can_invite = false;
+        assert_eq!(permissions_of(&comum, &s), 0, "só cargos convidam");
+
+        assert!(can_moderate(&mod_, &comum, &s));
+        assert!(!can_moderate(&mod_, &mod2, &s), "moderador não mexe em moderador");
+        assert!(!can_moderate(&mod_, &dono, &s));
+        assert!(can_moderate(&dono, &mod_, &s));
+        assert!(!can_moderate(&dono, &dono, &s));
+    }
 }

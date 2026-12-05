@@ -19,7 +19,7 @@ const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
 
 struct Client {
     user_id: i64,
-    /// Vê mensagens ocultas e quem está silenciado (por enquanto, só o dono).
+    /// Vê mensagens ocultas e quem está silenciado (dono ou cargo com `perm::MUTE_MEMBERS`).
     is_admin: bool,
     tx: mpsc::UnboundedSender<ServerMsg>,
     conn: quinn::Connection,
@@ -162,6 +162,7 @@ impl Hub {
     /// `admin`: inclui quem está silenciado.
     async fn members(&self, admin: bool) -> Result<Vec<User>> {
         let online: Vec<i64> = self.clients.lock().await.values().map(|c| c.user_id).collect();
+        let roles = db::member_roles(&self.db).await?;
         Ok(db::members(&self.db)
             .await?
             .into_iter()
@@ -169,11 +170,53 @@ impl Hub {
                 online: online.contains(&u.id),
                 is_owner: u.public_key == self.owner,
                 muted_until: if admin { u.muted_until.filter(|_| u.is_muted()) } else { None },
+                roles: roles.iter().filter(|(uid, _)| *uid == u.id).map(|(_, r)| *r).collect(),
                 id: u.id,
                 public_key: u.public_key,
                 display_name: u.display_name,
             })
             .collect())
+    }
+
+    /// Um membro (com o silêncio, visão de admin).
+    async fn member(&self, user_id: i64) -> Result<Option<User>> {
+        Ok(self.members(true).await?.into_iter().find(|u| u.id == user_id))
+    }
+
+    /// Quem está agindo: os dados dele, as permissões e o servidor.
+    async fn actor(&self, user_id: i64) -> Result<(User, u32, ServerInfo)> {
+        let (info, _) = db::server_info(&self.db).await?;
+        let me = self.member(user_id).await?.ok_or_else(|| anyhow::anyhow!("membro sumiu"))?;
+        let p = permissions_of(&me, &info);
+        Ok((me, p, info))
+    }
+
+    /// Cargos mudaram: recalcula quem é "admin" (vê mensagens ocultas e silêncios).
+    async fn refresh_admins(&self) -> Result<()> {
+        let (info, _) = db::server_info(&self.db).await?;
+        let members = self.members(true).await?;
+        for c in self.clients.lock().await.values_mut() {
+            if let Some(u) = members.iter().find(|u| u.id == c.user_id) {
+                c.is_admin = permissions_of(u, &info) & perm::MUTE_MEMBERS != 0;
+            }
+        }
+        Ok(())
+    }
+
+    async fn broadcast_server(&self) -> Result<()> {
+        let (info, _) = db::server_info(&self.db).await?;
+        self.broadcast(ServerMsg::ServerUpdated(Box::new(info))).await;
+        Ok(())
+    }
+
+    /// Lista de canais para cada um (a última mensagem visível muda conforme a pessoa).
+    async fn broadcast_channels(&self) -> Result<()> {
+        let targets: Vec<(i64, bool, mpsc::UnboundedSender<ServerMsg>)> =
+            self.clients.lock().await.values().map(|c| (c.user_id, c.is_admin, c.tx.clone())).collect();
+        for (user, admin, tx) in targets {
+            let _ = tx.send(ServerMsg::ChannelsUpdated(db::channels(&self.db, user, admin).await?));
+        }
+        Ok(())
     }
 
     pub async fn online_count(&self) -> usize {
@@ -245,6 +288,14 @@ async fn handle_connection(incoming: quinn::Incoming, hub: Arc<Hub>) -> Result<(
         if !valid {
             return reject(&mut send, ErrorCode::InvalidInvite, "convite inválido, expirado ou esgotado").await;
         }
+        if db::server_info(&hub.db).await?.0.locked {
+            return reject(
+                &mut send,
+                ErrorCode::InvalidInvite,
+                "o servidor está trancado: ninguém novo pode entrar agora",
+            )
+            .await;
+        }
     }
 
     // 2. Desafio
@@ -285,18 +336,19 @@ async fn handle_connection(incoming: quinn::Incoming, hub: Arc<Hub>) -> Result<(
     let conn_id = hub.next_conn.fetch_add(1, Ordering::Relaxed);
     let (tx, mut rx) = mpsc::unbounded_channel::<ServerMsg>();
     let was_online = hub.is_online(user_id).await;
-    hub.clients
-        .lock()
-        .await
-        .insert(conn_id, Client { user_id, is_admin: is_owner, tx: tx.clone(), conn: conn.clone() });
-
     let (server, _) = db::server_info(&hub.db).await?;
-    let members = hub.members(is_owner).await?;
+    let is_admin = match hub.member(user_id).await? {
+        Some(u) => permissions_of(&u, &server) & perm::MUTE_MEMBERS != 0,
+        None => is_owner,
+    };
+    hub.clients.lock().await.insert(conn_id, Client { user_id, is_admin, tx: tx.clone(), conn: conn.clone() });
+
+    let members = hub.members(is_admin).await?;
     let me = members.iter().find(|m| m.id == user_id).cloned().expect("acabei de registrar");
     let welcome = Welcome {
         me: me.clone(),
         server,
-        channels: db::channels(&hub.db, user_id, is_owner).await?,
+        channels: db::channels(&hub.db, user_id, is_admin).await?,
         members,
         read_states: db::read_states(&hub.db, user_id).await?,
         voice: hub.voice_list().await,
@@ -365,6 +417,49 @@ async fn handle_connection(incoming: quinn::Incoming, hub: Arc<Hub>) -> Result<(
     result
 }
 
+/// Confere se `actor` pode fazer `what` com `target`. `Ok(Err(msg))` = recusado (a mensagem de erro).
+async fn check_moderation(
+    hub: &Hub,
+    actor: i64,
+    target: i64,
+    need: u32,
+    what: &str,
+) -> Result<std::result::Result<(), ServerMsg>> {
+    let (me, p, info) = hub.actor(actor).await?;
+    if p & need == 0 {
+        return Ok(Err(err(ErrorCode::Forbidden, format!("você não tem permissão para {what}"))));
+    }
+    let Some(t) = hub.member(target).await? else {
+        return Ok(Err(err(ErrorCode::NotFound, "membro não encontrado")));
+    };
+    if !can_moderate(&me, &t, &info) {
+        let why = if t.is_owner {
+            "ninguém pode fazer isso com o dono"
+        } else {
+            "só o dono pode fazer isso com a moderação"
+        };
+        return Ok(Err(err(ErrorCode::Forbidden, why)));
+    }
+    Ok(Ok(()))
+}
+
+/// Nome de canal: texto vira minúsculo com hífens ("Jogos Hoje" → "jogos-hoje"); voz fica como escrito.
+fn clean_channel_name(name: &str, kind: ChannelKind) -> String {
+    let n = clean_name(name);
+    if kind == ChannelKind::Voice {
+        return n;
+    }
+    let slug: String = n
+        .to_lowercase()
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join("-")
+        .chars()
+        .filter(|c| c.is_alphanumeric() || *c == '-' || *c == '_')
+        .collect();
+    if slug.is_empty() { "canal".into() } else { slug }
+}
+
 fn clean_content(content: &str) -> Option<String> {
     let c = content.trim();
     (!c.is_empty() && c.chars().count() <= MAX_MESSAGE_CHARS).then(|| c.to_string())
@@ -424,7 +519,7 @@ async fn handle_command(
             let Some(old) = db::message(&hub.db, message_id).await? else {
                 return reply(err(ErrorCode::NotFound, "mensagem não encontrada"));
             };
-            if old.author_id != user_id && !is_owner {
+            if old.author_id != user_id && hub.actor(user_id).await?.1 & perm::MANAGE_MESSAGES == 0 {
                 return reply(err(ErrorCode::Forbidden, "você não pode apagar mensagens de outras pessoas"));
             }
             if old.content.is_some() {
@@ -437,7 +532,8 @@ async fn handle_command(
                 return reply(err(ErrorCode::NotFound, "canal não encontrado"));
             }
             let limit = limit.clamp(1, MAX_HISTORY_PAGE);
-            let (messages, has_more) = db::history(&hub.db, channel_id, before, limit, user_id, is_owner).await?;
+            let admin = hub.actor(user_id).await?.1 & perm::MUTE_MEMBERS != 0;
+            let (messages, has_more) = db::history(&hub.db, channel_id, before, limit, user_id, admin).await?;
             reply(ServerMsg::History { channel_id, messages, has_more })?;
         }
         ClientMsg::MarkRead { channel_id, message_id } => {
@@ -446,7 +542,13 @@ async fn handle_command(
             }
         }
         ClientMsg::CreateInvite { max_uses, expires_in_hours } => {
-            // Qualquer membro pode convidar (como o padrão do Discord).
+            let (_, p, info) = hub.actor(user_id).await?;
+            if p & perm::INVITE == 0 {
+                return reply(err(ErrorCode::Forbidden, "você não tem permissão para convidar"));
+            }
+            if info.locked {
+                return reply(err(ErrorCode::Forbidden, "o servidor está trancado: destranque para convidar"));
+            }
             if max_uses.is_some_and(|n| !(1..=1000).contains(&n))
                 || expires_in_hours.is_some_and(|h| !(1..=24 * 365).contains(&h))
             {
@@ -466,42 +568,29 @@ async fn handle_command(
             hub.remove_member(user_id, None).await?;
         }
         ClientMsg::Mute { user_id: target, minutes } => {
-            if !is_owner {
-                return reply(err(ErrorCode::Forbidden, "só o dono pode silenciar"));
-            }
             if minutes > 7 * 24 * 60 {
                 return reply(err(ErrorCode::InvalidInput, "silêncio de no máximo 7 dias"));
             }
-            let Some(u) = db::user_by_id(&hub.db, target).await?.filter(|u| u.member) else {
-                return reply(err(ErrorCode::NotFound, "membro não encontrado"));
-            };
-            if u.public_key == hub.owner {
-                return reply(err(ErrorCode::Forbidden, "o dono não pode ser silenciado"));
+            if let Err(e) = check_moderation(hub, user_id, target, perm::MUTE_MEMBERS, "silenciar").await? {
+                return reply(e);
             }
             let until = (minutes > 0).then(|| db::now_ms() + minutes as i64 * 60_000);
             db::set_muted(&hub.db, target, until).await?;
             // Silêncio "invisível": só os admins ficam sabendo (a pessoa não é avisada)
-            let user = User {
-                id: u.id,
-                public_key: u.public_key,
-                display_name: u.display_name,
-                online: hub.is_online(target).await,
-                is_owner: false,
-                muted_until: until,
-            };
-            hub.broadcast_member(None, user, false).await;
+            if let Some(mut user) = hub.member(target).await? {
+                user.muted_until = until;
+                hub.broadcast_member(None, user, false).await;
+            }
         }
         ClientMsg::Kick { user_id: target } | ClientMsg::Ban { user_id: target, .. } => {
             let banning = matches!(msg, ClientMsg::Ban { .. });
-            if !is_owner {
-                return reply(err(ErrorCode::Forbidden, "só o dono pode expulsar ou banir"));
+            let (need, what) = if banning { (perm::BAN, "banir") } else { (perm::KICK, "expulsar") };
+            if let Err(e) = check_moderation(hub, user_id, target, need, what).await? {
+                return reply(e);
             }
             let Some(u) = db::user_by_id(&hub.db, target).await? else {
                 return reply(err(ErrorCode::NotFound, "membro não encontrado"));
             };
-            if u.public_key == hub.owner {
-                return reply(err(ErrorCode::Forbidden, "o dono não pode ser expulso"));
-            }
             let reason = match &msg {
                 ClientMsg::Ban { reason: Some(r), .. } => {
                     let r: String = r.trim().chars().filter(|c| !c.is_control()).take(200).collect();
@@ -518,14 +607,14 @@ async fn handle_command(
             info!(user = %u.display_name, "{}", if banning { "banido" } else { "expulso" });
         }
         ClientMsg::ListBans => {
-            if !is_owner {
-                return reply(err(ErrorCode::Forbidden, "só o dono vê os banidos"));
+            if hub.actor(user_id).await?.1 & perm::BAN == 0 {
+                return reply(err(ErrorCode::Forbidden, "você não pode ver os banidos"));
             }
             reply(ServerMsg::Bans(db::bans(&hub.db).await?))?;
         }
         ClientMsg::Unban { public_key } => {
-            if !is_owner {
-                return reply(err(ErrorCode::Forbidden, "só o dono pode desbanir"));
+            if hub.actor(user_id).await?.1 & perm::BAN == 0 {
+                return reply(err(ErrorCode::Forbidden, "você não pode desbanir"));
             }
             db::unban(&hub.db, &public_key).await?;
             reply(ServerMsg::Bans(db::bans(&hub.db).await?))?;
@@ -556,11 +645,11 @@ async fn handle_command(
             }
         }
         ClientMsg::VoiceForceMute { user_id: target, muted } => {
-            if !is_owner {
-                return reply(err(ErrorCode::Forbidden, "só o dono pode mutar alguém na call"));
-            }
             if target == user_id {
                 return reply(err(ErrorCode::InvalidInput, "use o seu botão de microfone"));
+            }
+            if let Err(e) = check_moderation(hub, user_id, target, perm::VOICE_MODERATE, "mutar na call").await? {
+                return reply(e);
             }
             if muted {
                 hub.voice_forced.lock().await.insert(target);
@@ -573,10 +662,149 @@ async fn handle_command(
             hub.broadcast_voice().await;
         }
         ClientMsg::VoiceDisconnect { user_id: target } => {
-            if !is_owner {
-                return reply(err(ErrorCode::Forbidden, "só o dono pode tirar alguém da call"));
+            if let Err(e) = check_moderation(hub, user_id, target, perm::VOICE_MODERATE, "tirar da call").await? {
+                return reply(e);
             }
             hub.leave_voice(target).await;
+        }
+        ClientMsg::UpdateServer { name, description, locked, everyone_can_invite, retention_days } => {
+            if hub.actor(user_id).await?.1 & perm::MANAGE_SERVER == 0 {
+                return reply(err(ErrorCode::Forbidden, "você não pode mudar as configurações do servidor"));
+            }
+            let name = clean_name(&name);
+            let description: String =
+                description.trim().chars().filter(|c| !c.is_control()).take(MAX_DESCRIPTION_CHARS).collect();
+            if retention_days.is_some_and(|d| !(1..=3650).contains(&d)) {
+                return reply(err(ErrorCode::InvalidInput, "tempo de guardar mensagens inválido"));
+            }
+            db::update_server(&hub.db, &name, &description, locked, everyone_can_invite, retention_days).await?;
+            let removed = db::apply_retention(&hub.db).await?;
+            hub.broadcast_server().await?;
+            if removed > 0 {
+                info!("{removed} mensagens antigas apagadas (tempo de guardar mudou)");
+                hub.broadcast_channels().await?;
+            }
+        }
+        ClientMsg::SetServerIcon { png } => {
+            if hub.actor(user_id).await?.1 & perm::MANAGE_SERVER == 0 {
+                return reply(err(ErrorCode::Forbidden, "você não pode mudar o ícone"));
+            }
+            if let Some(p) = &png
+                && (p.len() > MAX_ICON_BYTES || !p.starts_with(b"\x89PNG\r\n\x1a\n"))
+            {
+                return reply(err(ErrorCode::InvalidInput, "o ícone precisa ser um PNG de até 64 KB"));
+            }
+            db::set_icon(&hub.db, png.as_deref()).await?;
+            hub.broadcast_server().await?;
+        }
+        ClientMsg::CreateChannel { name, kind } => {
+            if hub.actor(user_id).await?.1 & perm::MANAGE_CHANNELS == 0 {
+                return reply(err(ErrorCode::Forbidden, "você não pode mexer nos canais"));
+            }
+            if db::count_channels(&hub.db, None).await? >= MAX_CHANNELS as i64 {
+                return reply(err(ErrorCode::InvalidInput, format!("no máximo {MAX_CHANNELS} canais")));
+            }
+            db::create_channel(&hub.db, &clean_channel_name(&name, kind), kind).await?;
+            hub.broadcast_channels().await?;
+        }
+        ClientMsg::RenameChannel { channel_id, name } => {
+            if hub.actor(user_id).await?.1 & perm::MANAGE_CHANNELS == 0 {
+                return reply(err(ErrorCode::Forbidden, "você não pode mexer nos canais"));
+            }
+            let Some(kind) = db::channel_kind(&hub.db, channel_id).await? else {
+                return reply(err(ErrorCode::NotFound, "canal não encontrado"));
+            };
+            db::rename_channel(&hub.db, channel_id, &clean_channel_name(&name, kind)).await?;
+            hub.broadcast_channels().await?;
+        }
+        ClientMsg::DeleteChannel { channel_id } => {
+            if hub.actor(user_id).await?.1 & perm::MANAGE_CHANNELS == 0 {
+                return reply(err(ErrorCode::Forbidden, "você não pode mexer nos canais"));
+            }
+            let Some(kind) = db::channel_kind(&hub.db, channel_id).await? else {
+                return reply(err(ErrorCode::NotFound, "canal não encontrado"));
+            };
+            if kind == ChannelKind::Text && db::count_channels(&hub.db, Some(ChannelKind::Text)).await? <= 1 {
+                return reply(err(ErrorCode::InvalidInput, "o servidor precisa de pelo menos um canal de texto"));
+            }
+            db::delete_channel(&hub.db, channel_id).await?;
+            // Quem estava na call desse canal sai dela
+            let before = hub.voice.lock().await.len();
+            hub.voice.lock().await.retain(|_, m| m.channel_id != channel_id);
+            if hub.voice.lock().await.len() != before {
+                hub.broadcast_voice().await;
+            }
+            hub.broadcast_channels().await?;
+        }
+        ClientMsg::ReorderChannels { ids } => {
+            if hub.actor(user_id).await?.1 & perm::MANAGE_CHANNELS == 0 {
+                return reply(err(ErrorCode::Forbidden, "você não pode mexer nos canais"));
+            }
+            if ids.len() > MAX_CHANNELS * 2 {
+                return reply(err(ErrorCode::InvalidInput, "lista grande demais"));
+            }
+            db::reorder_channels(&hub.db, &ids).await?;
+            hub.broadcast_channels().await?;
+        }
+        ClientMsg::CreateRole { name, color, permissions } => {
+            if !is_owner {
+                return reply(err(ErrorCode::Forbidden, "só o dono mexe nos cargos"));
+            }
+            if db::roles(&hub.db).await?.len() >= MAX_ROLES {
+                return reply(err(ErrorCode::InvalidInput, format!("no máximo {MAX_ROLES} cargos")));
+            }
+            db::create_role(&hub.db, &clean_name(&name), color & 0xFF_FFFF, permissions & perm::ALL).await?;
+            hub.broadcast_server().await?;
+        }
+        ClientMsg::UpdateRole { role_id, name, color, permissions } => {
+            if !is_owner {
+                return reply(err(ErrorCode::Forbidden, "só o dono mexe nos cargos"));
+            }
+            if !db::update_role(&hub.db, role_id, &clean_name(&name), color & 0xFF_FFFF, permissions & perm::ALL)
+                .await?
+            {
+                return reply(err(ErrorCode::NotFound, "cargo não encontrado"));
+            }
+            hub.refresh_admins().await?;
+            hub.broadcast_server().await?;
+        }
+        ClientMsg::DeleteRole { role_id } => {
+            if !is_owner {
+                return reply(err(ErrorCode::Forbidden, "só o dono mexe nos cargos"));
+            }
+            db::delete_role(&hub.db, role_id).await?;
+            hub.refresh_admins().await?;
+            hub.broadcast_server().await?;
+            // Os membros perderam o cargo: manda todo mundo de novo
+            for u in hub.members(true).await? {
+                hub.broadcast_member(None, u, false).await;
+            }
+        }
+        ClientMsg::SetMemberRoles { user_id: target, roles } => {
+            if !is_owner {
+                return reply(err(ErrorCode::Forbidden, "só o dono dá cargos"));
+            }
+            if hub.member(target).await?.is_none() {
+                return reply(err(ErrorCode::NotFound, "membro não encontrado"));
+            }
+            db::set_member_roles(&hub.db, target, &roles).await?;
+            hub.refresh_admins().await?;
+            if let Some(u) = hub.member(target).await? {
+                hub.broadcast_member(None, u, false).await;
+            }
+        }
+        ClientMsg::ListInvites => {
+            if hub.actor(user_id).await?.1 & perm::MANAGE_SERVER == 0 {
+                return reply(err(ErrorCode::Forbidden, "você não pode ver os convites"));
+            }
+            reply(ServerMsg::Invites(db::active_invites(&hub.db).await?))?;
+        }
+        ClientMsg::RevokeInvite { code } => {
+            if hub.actor(user_id).await?.1 & perm::MANAGE_SERVER == 0 {
+                return reply(err(ErrorCode::Forbidden, "você não pode cancelar convites"));
+            }
+            db::revoke_invite(&hub.db, &code).await?;
+            reply(ServerMsg::Invites(db::active_invites(&hub.db).await?))?;
         }
         ClientMsg::Ping => reply(ServerMsg::Pong)?,
         ClientMsg::Hello { .. } | ClientMsg::Auth { .. } => {

@@ -324,7 +324,44 @@ component MembersPanel inherits VerticalLayout {
                         VerticalLayout {
                             padding: 6px;
                             spacing: 2px;
-                            Text {
+                            // Cargos (só o dono dá): toque para pôr ou tirar
+                            if m.can-roles && AppState.roles.length > 0: Text {
+                                text: "Cargos";
+                                color: Theme.text-faint;
+                                font-size: Theme.font-small;
+                                height: 22px;
+                                vertical-alignment: center;
+                                x: 8px;
+                            }
+                            if m.can-roles: VerticalLayout {
+                                spacing: 2px;
+                                for r[ri] in AppState.roles: Rectangle {
+                                    height: 30px;
+                                    border-radius: 6px;
+                                    background: role-ta.has-hover ? Theme.hover : transparent;
+                                    role-ta := TouchArea {
+                                        mouse-cursor: pointer;
+                                        clicked => { AppState.set-member-role(m.id, r.id, !m.role-flags[ri]); }
+                                    }
+                                    HorizontalLayout {
+                                        padding-left: 8px;
+                                        padding-right: 8px;
+                                        spacing: 8px;
+                                        Rectangle {
+                                            y: (parent.height - self.height) / 2;
+                                            width: 16px;
+                                            height: 16px;
+                                            border-radius: 4px;
+                                            border-width: 2px;
+                                            border-color: r.color;
+                                            background: m.role-flags[ri] ? r.color : transparent;
+                                        }
+                                        Text { text: r.name; color: Theme.text; vertical-alignment: center; overflow: elide; }
+                                    }
+                                }
+                            }
+                            if m.can-roles && (m.can-mute || m.can-kick || m.can-ban): Rectangle { height: 1px; background: Theme.border; }
+                            if m.can-mute: Text {
                                 text: m.muted ? "Silenciado · mudar para" : "Silenciar por";
                                 color: Theme.text-faint;
                                 font-size: Theme.font-small;
@@ -332,7 +369,7 @@ component MembersPanel inherits VerticalLayout {
                                 vertical-alignment: center;
                                 x: 8px;
                             }
-                            HorizontalLayout {
+                            if m.can-mute: HorizontalLayout {
                                 padding-left: 4px;
                                 padding-right: 4px;
                                 padding-bottom: 4px;
@@ -348,14 +385,14 @@ component MembersPanel inherits VerticalLayout {
                                     Text { text: d.label; color: Theme.text; font-weight: 600; font-size: 13px; }
                                 }
                             }
-                            if m.muted: NavItem {
+                            if m.can-mute && m.muted: NavItem {
                                 label: "Tirar o silêncio";
                                 icon: @image-url("icons/volume.svg");
                                 has-icon: true;
                                 clicked => { AppState.mute-member(m.id, 0); menu.close(); }
                             }
-                            Rectangle { height: 1px; background: Theme.border; }
-                            NavItem {
+                            if m.can-mute && (m.can-kick || m.can-ban): Rectangle { height: 1px; background: Theme.border; }
+                            if m.can-kick: NavItem {
                                 label: "Expulsar";
                                 icon: @image-url("icons/user-x.svg");
                                 has-icon: true;
@@ -367,7 +404,7 @@ component MembersPanel inherits VerticalLayout {
                                     AppState.dialog = "kick-member";
                                 }
                             }
-                            NavItem {
+                            if m.can-ban: NavItem {
                                 label: "Banir";
                                 icon: @image-url("icons/ban.svg");
                                 has-icon: true;
@@ -398,7 +435,7 @@ component MembersPanel inherits VerticalLayout {
                             alignment: center;
                             horizontal-stretch: 1;
                             Text { text: m.name; color: Theme.text; font-weight: 600; overflow: elide; }
-                            if m.role != "": Text { text: m.role; font-size: Theme.font-small; color: Theme.teal; }
+                            if m.role != "": Text { text: m.role; font-size: Theme.font-small; color: m.role-color; }
                             if m.muted: Text { text: "Silenciado"; font-size: Theme.font-small; color: Theme.warning; }
                         }
                         if m.in-voice: Icon {
@@ -464,9 +501,11 @@ component MembersPanel inherits VerticalLayout {
             label: "Configurações do servidor";
             icon: @image-url("icons/settings.svg");
             has-icon: true;
-            clicked => { AppState.toast = "Configurações do servidor: em breve"; }
+            visible: AppState.can-settings;
+            height: AppState.can-settings ? 36px : 0px;
+            clicked => { AppState.open-settings(); }
         }
-        if AppState.server-owner: NavItem {
+        if AppState.can-ban: NavItem {
             label: "Banidos";
             icon: @image-url("icons/ban.svg");
             has-icon: true;

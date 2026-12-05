@@ -21,6 +21,8 @@ hex = { workspace = true }
 if-addrs = { workspace = true }
 igd-next = { workspace = true }
 bytes = { workspace = true }
+postcard = { workspace = true }
+serde = { workspace = true }
 
 [dev-dependencies]
 tempfile = { workspace = true }

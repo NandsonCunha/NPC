@@ -22,6 +22,8 @@ postcard = { workspace = true }
 hex = { workspace = true }
 getrandom = { workspace = true }
 cpal = { workspace = true }
+rfd = { workspace = true }
+image = { workspace = true }
 opus = { workspace = true }
 bytes = { workspace = true }
 

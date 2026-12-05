@@ -32,6 +32,7 @@ slint::include_modules!();
 
 mod demo;
 mod profile;
+mod settings;
 mod snapshot;
 mod ui_models;
 mod util;
@@ -451,6 +452,12 @@ fn main() -> Result<(), slint::PlatformError> {
                     }
                     continue;
                 }
+                if let NetEvent::Msg(ServerMsg::Invites(list)) = &ev {
+                    app.set_invites(model(settings::invite_items(list)));
+                    app.set_invites_loading(false);
+                    continue;
+                }
+                let server_updated = matches!(ev, NetEvent::Msg(ServerMsg::ServerUpdated(_)));
                 if let NetEvent::Msg(ServerMsg::Bans(list)) = &ev {
                     let items: Vec<BanItem> = list
                         .iter()
@@ -484,6 +491,9 @@ fn main() -> Result<(), slint::PlatformError> {
                     .then(|| my_voice(&c.data.servers[idx]))
                     .flatten();
                 let changed = c.data.servers[idx].apply(ev);
+                if server_updated && app.get_page() == "settings" && app.get_current_server() == idx as i32 {
+                    settings::load_fields(&app, &c.data.servers[idx]);
+                }
                 if let Some(before) = voice_before
                     && app.get_voice_server() == idx as i32
                 {
@@ -550,6 +560,7 @@ fn main() -> Result<(), slint::PlatformError> {
             if list_changed {
                 c.save_list();
             }
+            settings::mark_paused(&mut c);
             redraw(&ui, &c);
         }
     });
@@ -798,6 +809,8 @@ fn main() -> Result<(), slint::PlatformError> {
             }
         }
     });
+
+    settings::install(&ui, &ctx);
 
     app.on_invite_route_changed({
         let (ui, ctx) = (ui.as_weak(), ctx.clone());
@@ -1327,6 +1340,8 @@ fn main() -> Result<(), slint::PlatformError> {
                 "profile" => app.invoke_open_profile(),
                 "minimize" => app.set_call_minimized(true),
                 "options" => app.set_options_open(true),
+                "settings" => app.invoke_open_settings(),
+                t if t.starts_with("tab-") => app.set_settings_tab(t[4..].into()),
                 "home" => app.invoke_go_home(),
                 "login" => app.set_logged_in(false),
                 "join" => app.set_dialog("join".into()),

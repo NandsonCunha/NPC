@@ -28,6 +28,10 @@ shots=(
   "editando:server,edit,dark"
   "call-minimizada:server,voice,minimize,dark"
   "call-no-inicio:server,voice,home,dark"
+  "config-geral:server,settings,dark"
+  "config-canais:server,settings,tab-canais,dark"
+  "config-cargos:server,settings,tab-cargos,dark"
+  "membros-opcoes:server,options,dark"
 )
 
 for s in "${shots[@]}"; do

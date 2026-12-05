@@ -5,10 +5,11 @@ import { Sidebar } from "sidebar.slint";
 import { ChatView, HomeView } from "chat.slint";
 import { RightPanel, MiniCall } from "right-panel.slint";
 import { ProfilePage } from "profile.slint";
+import { SettingsPage } from "settings.slint";
 import { LoginPage } from "login.slint";
 
 export { AppState, Theme }
-export { ServerItem, ChannelItem, MessageItem, MemberItem, VoiceParticipant, BanItem } from "components.slint";
+export { ServerItem, ChannelItem, MessageItem, MemberItem, VoiceParticipant, BanItem, RoleItem, InviteItem } from "components.slint";
 
 component TopBar inherits Rectangle {
     background: Theme.topbar;
@@ -92,8 +93,13 @@ component Dialog inherits Rectangle {
                     height: self.preferred-height;
                 }
                 HorizontalLayout {
-                    alignment: end;
                     spacing: 10px;
+                    Button {
+                        text: "Restaurar de um backup...";
+                        enabled: !AppState.join-busy;
+                        clicked => { AppState.restore-backup(); }
+                    }
+                    Rectangle { horizontal-stretch: 1; }
                     Button { text: "Cancelar"; clicked => { AppState.dialog = ""; AppState.join-error = ""; } }
                     Button {
                         text: AppState.join-busy ? "Criando..." : "Criar";
@@ -279,6 +285,27 @@ component Dialog inherits Rectangle {
                 }
             }
 
+            if AppState.dialog == "delete-channel": VerticalLayout {
+                spacing: 12px;
+                Text { text: "Apagar o canal " + AppState.pending-channel-name + "?"; font-size: Theme.font-large; font-weight: 700; color: Theme.text; wrap: word-wrap; height: self.preferred-height; }
+                Text {
+                    text: "Todas as mensagens deste canal são apagadas para todo mundo. Isso não pode ser desfeito.";
+                    color: Theme.text-muted;
+                    wrap: word-wrap;
+                    height: self.preferred-height;
+                }
+                HorizontalLayout {
+                    alignment: end;
+                    spacing: 10px;
+                    Button { text: "Cancelar"; clicked => { AppState.dialog = ""; } }
+                    Button {
+                        text: "Apagar canal";
+                        danger: true;
+                        clicked => { AppState.delete-channel(AppState.pending-channel); AppState.dialog = ""; }
+                    }
+                }
+            }
+
             if AppState.dialog == "logout": VerticalLayout {
                 spacing: 12px;
                 Text { text: "Sair desta conta?"; font-size: Theme.font-large; font-weight: 700; color: Theme.text; }
@@ -348,10 +375,10 @@ export component AppWindow inherits Window {
             vertical-stretch: 1;
             Sidebar { width: 260px; }
             if AppState.page == "profile": ProfilePage { horizontal-stretch: 1; }
-            if AppState.page != "profile" && AppState.current-server < 0: HomeView { horizontal-stretch: 1; }
-            if AppState.page != "profile" && AppState.current-server >= 0: ChatView { horizontal-stretch: 1; }
-            // Cresce com a janela: 3 pessoas por linha na call
-            if AppState.page != "profile" && AppState.current-server >= 0: RightPanel {
+            if AppState.page == "settings" && AppState.current-server >= 0: SettingsPage { horizontal-stretch: 1; }
+            if AppState.page != "profile" && AppState.page != "settings" && AppState.current-server < 0: HomeView { horizontal-stretch: 1; }
+            if AppState.page != "profile" && AppState.page != "settings" && AppState.current-server >= 0: ChatView { horizontal-stretch: 1; }
+            if AppState.page != "profile" && AppState.page != "settings" && AppState.current-server >= 0: RightPanel {
                 // Só a call fica larga (3 pessoas por linha); membros e opções mantêm 340px
                 width: AppState.voice-channel >= 0 && AppState.voice-server == AppState.current-server && !AppState.call-minimized
                     ? max(380px, min(620px, root.width * 0.32)) : 340px;

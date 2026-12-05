@@ -5,7 +5,9 @@ use std::path::{Path, PathBuf};
 
 use npc_common::Invite;
 use npc_common::identity::{data_dir, write_private};
-use npc_common::protocol::{Channel, ChannelKind, ClientMsg, Message, ServerMsg, User, VoiceMember, Welcome};
+use npc_common::protocol::{
+    Channel, ChannelKind, ClientMsg, Message, ServerInfo, ServerMsg, User, VoiceMember, Welcome, perm,
+};
 use serde::{Deserialize, Serialize};
 use tokio::sync::mpsc::UnboundedSender;
 
@@ -67,6 +69,8 @@ pub struct ServerConn {
     pub invite: Invite,
     pub name: String,
     pub description: String,
+    /// Configurações (ícone, cargos, trancado...). `name`/`description` acompanham.
+    pub info: ServerInfo,
     pub status: ConnStatus,
     pub me: Option<User>,
     pub channels: Vec<Channel>,
@@ -100,6 +104,7 @@ impl ServerConn {
             invite,
             name,
             description: String::new(),
+            info: ServerInfo::default(),
             status: ConnStatus::Connecting,
             me: None,
             channels: vec![],
@@ -121,6 +126,30 @@ impl ServerConn {
     /// Sou o dono deste servidor?
     pub fn i_am_owner(&self) -> bool {
         self.me.as_ref().is_some_and(|u| u.is_owner)
+    }
+
+    /// Minhas permissões neste servidor (`perm::*`).
+    pub fn my_perms(&self) -> u32 {
+        let Some(me) = &self.me else { return 0 };
+        // Os meus cargos podem ter mudado: a lista de membros tem a versão mais nova
+        let me = self.members.iter().find(|m| m.id == me.id).unwrap_or(me);
+        npc_common::protocol::permissions_of(me, &self.info)
+    }
+
+    pub fn can(&self, p: u32) -> bool {
+        self.my_perms() & p != 0
+    }
+
+    /// Posso moderar esta pessoa (silenciar, expulsar, banir, mutar na call), com `need`?
+    pub fn can_moderate(&self, target: i64, need: u32) -> bool {
+        let (Some(me), Some(t)) = (self.me.as_ref(), self.member(target)) else { return false };
+        let me = self.members.iter().find(|m| m.id == me.id).unwrap_or(me);
+        self.can(need) && npc_common::protocol::can_moderate(me, t, &self.info)
+    }
+
+    /// Posso abrir as configurações do servidor?
+    pub fn can_open_settings(&self) -> bool {
+        self.i_am_owner() || self.can(perm::MANAGE_SERVER | perm::MANAGE_CHANNELS)
     }
 
     pub fn online(&self) -> bool {
@@ -176,8 +205,9 @@ impl ServerConn {
     }
 
     fn apply_welcome(&mut self, w: Welcome) {
-        self.name = w.server.name;
-        self.description = w.server.description;
+        self.name = w.server.name.clone();
+        self.description = w.server.description.clone();
+        self.info = w.server;
         self.me = Some(w.me);
         self.channels = w.channels;
         self.members = w.members;
@@ -293,6 +323,31 @@ impl ServerConn {
                 self.voice = list;
                 Changed { channels: true, members: true, ..Default::default() }
             }
+            ServerMsg::ServerUpdated(info) => {
+                self.name = info.name.clone();
+                self.description = info.description.clone();
+                self.info = *info;
+                self.dirty = true;
+                Changed::all()
+            }
+            ServerMsg::ChannelsUpdated(list) => {
+                // Mensagens já carregadas continuam; as de canais apagados somem
+                for c in &list {
+                    if let Some(old) = self.channels.iter().find(|o| o.id == c.id)
+                        && c.last_message_id < old.last_message_id
+                    {
+                        // Mensagens antigas apagadas pelo tempo de guardar: recarrega
+                        self.messages.remove(&c.id);
+                    }
+                }
+                self.channels = list;
+                self.messages.retain(|ch, _| self.channels.iter().any(|c| c.id == *ch));
+                if self.current_channel.is_none_or(|c| !self.channels.iter().any(|x| x.id == c)) {
+                    self.current_channel = self.first_text_channel();
+                }
+                self.dirty = true;
+                Changed::all()
+            }
             ServerMsg::MemberRemoved { user_id } => {
                 self.members.retain(|m| m.id != user_id);
                 Changed { server: true, members: true, messages: self.current_channel, ..Default::default() }
@@ -314,6 +369,7 @@ impl ServerConn {
             ServerMsg::Error { .. }
             | ServerMsg::InviteCreated { .. }
             | ServerMsg::Bans(_)
+            | ServerMsg::Invites(_)
             | ServerMsg::Pong
             | ServerMsg::Challenge { .. }
             | ServerMsg::Welcome(_) => Changed::default(),
@@ -464,6 +520,7 @@ const CACHE_MESSAGES: usize = 100;
 struct Cache {
     name: String,
     description: String,
+    info: ServerInfo,
     me: Option<User>,
     channels: Vec<Channel>,
     members: Vec<User>,
@@ -489,6 +546,7 @@ impl ServerConn {
         let cache = Cache {
             name: self.name.clone(),
             description: self.description.clone(),
+            info: self.info.clone(),
             me: self.me.clone(),
             channels: self.channels.clone(),
             members: self.members.clone(),
@@ -518,6 +576,7 @@ impl ServerConn {
         let Ok(c) = postcard::from_bytes::<Cache>(&bytes) else { return };
         self.name = c.name;
         self.description = c.description;
+        self.info = c.info;
         self.me = c.me;
         self.channels = c.channels;
         self.members = c.members;
@@ -561,10 +620,11 @@ mod tests {
             online: true,
             is_owner: id == 1,
             muted_until: None,
+            roles: vec![],
         };
         s.apply(NetEvent::Welcome(Box::new(Welcome {
             me: user(1, "Marina"),
-            server: npc_common::protocol::ServerInfo { name: "Os Brabos".into(), description: String::new() },
+            server: npc_common::protocol::ServerInfo { name: "Os Brabos".into(), ..Default::default() },
             channels: vec![Channel {
                 id: 10,
                 name: "geral".into(),
@@ -643,7 +703,7 @@ mod tests {
         // Conectou: o Welcome mantém o cache até o histórico novo chegar...
         let w = Welcome {
             me: s.me.clone().unwrap(),
-            server: npc_common::protocol::ServerInfo { name: "Os Brabos".into(), description: String::new() },
+            server: npc_common::protocol::ServerInfo { name: "Os Brabos".into(), ..Default::default() },
             channels: s.channels.clone(),
             members: s.members.clone(),
             read_states: vec![],

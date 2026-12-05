@@ -39,6 +39,10 @@ if-addrs = "0.13"
 # Abrir a porta no roteador (UPnP). Versão síncrona: leve, roda numa thread à parte.
 igd-next = "0.18"
 socket2 = "0.6"
+# Seletor de arquivos nativo (portal do KDE/GNOME no Linux, diálogo do Windows)
+rfd = "0.18"
+# Ícone do servidor: abrir PNG/JPEG/WebP e reduzir para 128×128
+image = { version = "0.25", default-features = false, features = ["png", "jpeg", "webp", "gif"] }
 # Voz: captura/reprodução de áudio e codec Opus (libopus do sistema, via pkg-config)
 cpal = "0.18"
 opus = "0.4"

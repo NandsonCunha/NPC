@@ -423,3 +423,98 @@ async fn admin_muta_e_tira_da_call() {
 
     t.running.shutdown().await;
 }
+
+#[tokio::test]
+async fn configuracoes_cargos_canais_e_trancar() {
+    use npc_common::protocol::perm;
+    let t = setup().await;
+    let inv = t.invite(None, None).await;
+    let mut owner = Session::connect(&t.no_code(), &t.owner, "Marina").await.unwrap();
+    let mut l = Session::connect(&inv, &Identity::generate(), "Lucas").await.unwrap();
+    let mut b = Session::connect(&inv, &Identity::generate(), "Bia").await.unwrap();
+    let (lucas, bia) = (l.welcome.me.id, b.welcome.me.id);
+
+    // Sem cargo, o Lucas não muda nada
+    l.send(&ClientMsg::CreateChannel { name: "x".into(), kind: ChannelKind::Text }).await.unwrap();
+    expect(&mut l, |m| matches!(m, ServerMsg::Error { code: ErrorCode::Forbidden, .. })).await;
+
+    // Dono cria o cargo Moderador e dá para o Lucas
+    owner
+        .send(&ClientMsg::CreateRole {
+            name: "Moderador".into(),
+            color: 0x7aa2f7,
+            permissions: perm::KICK | perm::MANAGE_CHANNELS,
+        })
+        .await
+        .unwrap();
+    let role = expect(&mut l, |m| matches!(m, ServerMsg::ServerUpdated(s) if s.roles.len() == 1)).await;
+    let ServerMsg::ServerUpdated(info) = role else { unreachable!() };
+    owner.send(&ClientMsg::SetMemberRoles { user_id: lucas, roles: vec![info.roles[0].id] }).await.unwrap();
+    expect(&mut b, |m| matches!(m, ServerMsg::MemberUpdated(u) if u.id == lucas && u.roles.len() == 1)).await;
+
+    // Agora ele cria canal (nome de texto vira "jogos-hoje"), reordena e apaga
+    l.send(&ClientMsg::CreateChannel { name: "Jogos Hoje".into(), kind: ChannelKind::Text }).await.unwrap();
+    let chans =
+        expect(&mut b, |m| matches!(m, ServerMsg::ChannelsUpdated(c) if c.iter().any(|c| c.name == "jogos-hoje")))
+            .await;
+    let ServerMsg::ChannelsUpdated(chans) = chans else { unreachable!() };
+    let novo = chans.iter().find(|c| c.name == "jogos-hoje").unwrap().id;
+    let mut ids: Vec<i64> = chans.iter().map(|c| c.id).collect();
+    ids.retain(|i| *i != novo);
+    ids.insert(0, novo);
+    l.send(&ClientMsg::ReorderChannels { ids }).await.unwrap();
+    expect(&mut b, |m| matches!(m, ServerMsg::ChannelsUpdated(c) if c[0].id == novo)).await;
+    l.send(&ClientMsg::DeleteChannel { channel_id: novo }).await.unwrap();
+    expect(&mut b, |m| matches!(m, ServerMsg::ChannelsUpdated(c) if !c.iter().any(|c| c.id == novo))).await;
+
+    // Moderador expulsa quem não tem cargo, mas não mexe com o dono
+    l.send(&ClientMsg::Kick { user_id: owner.welcome.me.id }).await.unwrap();
+    expect(&mut l, |m| matches!(m, ServerMsg::Error { code: ErrorCode::Forbidden, .. })).await;
+    // Bia não pode convidar se "todos podem convidar" estiver desligado
+    owner
+        .send(&ClientMsg::UpdateServer {
+            name: "Os Brabos".into(),
+            description: "nova".into(),
+            locked: false,
+            everyone_can_invite: false,
+            retention_days: None,
+        })
+        .await
+        .unwrap();
+    expect(&mut b, |m| matches!(m, ServerMsg::ServerUpdated(s) if !s.everyone_can_invite && s.description == "nova"))
+        .await;
+    b.send(&ClientMsg::CreateInvite { max_uses: None, expires_in_hours: None }).await.unwrap();
+    expect(&mut b, |m| matches!(m, ServerMsg::Error { code: ErrorCode::Forbidden, .. })).await;
+    l.send(&ClientMsg::Kick { user_id: bia }).await.unwrap();
+    expect(&mut b, |m| matches!(m, ServerMsg::Removed { banned: false, .. })).await;
+
+    // Convites ativos: listar e cancelar
+    owner.send(&ClientMsg::ListInvites).await.unwrap();
+    let list = expect(&mut owner, |m| matches!(m, ServerMsg::Invites(_))).await;
+    let ServerMsg::Invites(list) = list else { unreachable!() };
+    assert!(!list.is_empty());
+    owner.send(&ClientMsg::RevokeInvite { code: inv.code.clone() }).await.unwrap();
+    expect(&mut owner, |m| matches!(m, ServerMsg::Invites(l) if !l.iter().any(|i| i.code == inv.code))).await;
+
+    // Trancado: ninguém novo entra, nem com convite válido
+    let inv2 = t.invite(None, None).await;
+    owner
+        .send(&ClientMsg::UpdateServer {
+            name: "Os Brabos".into(),
+            description: String::new(),
+            locked: true,
+            everyone_can_invite: true,
+            retention_days: Some(30),
+        })
+        .await
+        .unwrap();
+    expect(&mut owner, |m| matches!(m, ServerMsg::ServerUpdated(s) if s.locked && s.retention_days == Some(30))).await;
+    let e = Session::connect(&inv2, &Identity::generate(), "Rafa").await.err().expect("trancado");
+    assert!(e.to_string().contains("trancado"), "{e}");
+
+    // Ícone: só PNG
+    owner.send(&ClientMsg::SetServerIcon { png: Some(b"nao-e-png".to_vec()) }).await.unwrap();
+    expect(&mut owner, |m| matches!(m, ServerMsg::Error { code: ErrorCode::InvalidInput, .. })).await;
+
+    t.running.shutdown().await;
+}

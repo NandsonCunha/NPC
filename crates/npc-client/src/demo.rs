@@ -19,6 +19,8 @@ fn user(id: i64, name: &str, online: bool, owner: bool) -> User {
         online,
         is_owner: owner,
         muted_until: None,
+        // Lucas é moderador nos exemplos
+        roles: if name == "Lucas" { vec![1] } else { vec![] },
     }
 }
 
@@ -61,7 +63,20 @@ fn server(
     let mut s = ServerConn::new(id, invite, name.into());
     s.apply(NetEvent::Welcome(Box::new(Welcome {
         me,
-        server: ServerInfo { name: name.into(), description: desc.into() },
+        server: ServerInfo {
+            name: name.into(),
+            description: desc.into(),
+            everyone_can_invite: true,
+            roles: vec![npc_common::protocol::Role {
+                id: 1,
+                name: "Moderador".into(),
+                color: 0x7aa2f7,
+                permissions: npc_common::protocol::perm::KICK
+                    | npc_common::protocol::perm::MUTE_MEMBERS
+                    | npc_common::protocol::perm::VOICE_MODERATE,
+            }],
+            ..Default::default()
+        },
         channels,
         members,
         read_states: read

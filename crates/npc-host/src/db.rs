@@ -6,7 +6,7 @@ use std::time::Duration;
 
 use anyhow::{Context, Result};
 use npc_common::PublicKey;
-use npc_common::protocol::{Channel, ChannelKind, Message, ReadState, ServerInfo};
+use npc_common::protocol::{Channel, ChannelKind, InviteInfo, Message, ReadState, Role, ServerInfo};
 use sqlx::sqlite::{SqliteConnectOptions, SqliteJournalMode, SqlitePoolOptions, SqliteRow, SqliteSynchronous};
 use sqlx::{Row, SqlitePool};
 
@@ -60,12 +60,126 @@ pub async fn init_server(db: &SqlitePool, name: &str, description: &str, owner: 
 }
 
 pub async fn server_info(db: &SqlitePool) -> Result<(ServerInfo, PublicKey)> {
-    let row = sqlx::query("SELECT name, description, owner_public_key FROM server_info WHERE id = 1")
-        .fetch_one(db)
-        .await
-        .context("servidor ainda não foi criado (rode `npc-host init`)")?;
+    let row = sqlx::query(
+        "SELECT name, description, owner_public_key, icon, locked, everyone_can_invite, retention_days
+         FROM server_info WHERE id = 1",
+    )
+    .fetch_one(db)
+    .await
+    .context("servidor ainda não foi criado (rode `npc-host init`)")?;
     let owner: Vec<u8> = row.get("owner_public_key");
-    Ok((ServerInfo { name: row.get("name"), description: row.get("description") }, PublicKey::from_slice(&owner)?))
+    let info = ServerInfo {
+        name: row.get("name"),
+        description: row.get("description"),
+        icon: row.get("icon"),
+        locked: row.get("locked"),
+        everyone_can_invite: row.get("everyone_can_invite"),
+        retention_days: row.get::<Option<i64>, _>("retention_days").map(|d| d as u32),
+        roles: roles(db).await?,
+    };
+    Ok((info, PublicKey::from_slice(&owner)?))
+}
+
+pub async fn update_server(
+    db: &SqlitePool,
+    name: &str,
+    description: &str,
+    locked: bool,
+    everyone_can_invite: bool,
+    retention_days: Option<u32>,
+) -> Result<()> {
+    sqlx::query(
+        "UPDATE server_info SET name = ?, description = ?, locked = ?, everyone_can_invite = ?, retention_days = ? WHERE id = 1",
+    )
+    .bind(name)
+    .bind(description)
+    .bind(locked)
+    .bind(everyone_can_invite)
+    .bind(retention_days.map(|d| d as i64))
+    .execute(db)
+    .await?;
+    Ok(())
+}
+
+pub async fn set_icon(db: &SqlitePool, png: Option<&[u8]>) -> Result<()> {
+    sqlx::query("UPDATE server_info SET icon = ? WHERE id = 1").bind(png).execute(db).await?;
+    Ok(())
+}
+
+/// Apaga as mensagens mais velhas que o tempo configurado. Devolve quantas.
+pub async fn apply_retention(db: &SqlitePool) -> Result<u64> {
+    let days: Option<i64> =
+        sqlx::query("SELECT retention_days FROM server_info WHERE id = 1").fetch_one(db).await?.get("retention_days");
+    let Some(days) = days else { return Ok(0) };
+    let cutoff = now_ms() - days * 24 * 3_600_000;
+    Ok(sqlx::query("DELETE FROM messages WHERE created_at < ?").bind(cutoff).execute(db).await?.rows_affected())
+}
+
+// ---------- Cargos ----------
+
+pub async fn roles(db: &SqlitePool) -> Result<Vec<Role>> {
+    let rows =
+        sqlx::query("SELECT id, name, color, permissions FROM roles ORDER BY position, id").fetch_all(db).await?;
+    Ok(rows
+        .iter()
+        .map(|r| Role {
+            id: r.get("id"),
+            name: r.get("name"),
+            color: r.get::<i64, _>("color") as u32,
+            permissions: r.get::<i64, _>("permissions") as u32,
+        })
+        .collect())
+}
+
+pub async fn create_role(db: &SqlitePool, name: &str, color: u32, permissions: u32) -> Result<i64> {
+    let row = sqlx::query(
+        "INSERT INTO roles (name, color, permissions, position, created_at)
+         VALUES (?, ?, ?, (SELECT COALESCE(MAX(position), 0) + 1 FROM roles), ?) RETURNING id",
+    )
+    .bind(name)
+    .bind(color as i64)
+    .bind(permissions as i64)
+    .bind(now_ms())
+    .fetch_one(db)
+    .await?;
+    Ok(row.get("id"))
+}
+
+/// `false` = cargo não existe.
+pub async fn update_role(db: &SqlitePool, id: i64, name: &str, color: u32, permissions: u32) -> Result<bool> {
+    let r = sqlx::query("UPDATE roles SET name = ?, color = ?, permissions = ? WHERE id = ?")
+        .bind(name)
+        .bind(color as i64)
+        .bind(permissions as i64)
+        .bind(id)
+        .execute(db)
+        .await?;
+    Ok(r.rows_affected() > 0)
+}
+
+pub async fn delete_role(db: &SqlitePool, id: i64) -> Result<bool> {
+    Ok(sqlx::query("DELETE FROM roles WHERE id = ?").bind(id).execute(db).await?.rows_affected() > 0)
+}
+
+/// Cargos de cada membro: (usuário, cargo).
+pub async fn member_roles(db: &SqlitePool) -> Result<Vec<(i64, i64)>> {
+    let rows = sqlx::query("SELECT user_id, role_id FROM member_roles").fetch_all(db).await?;
+    Ok(rows.iter().map(|r| (r.get("user_id"), r.get("role_id"))).collect())
+}
+
+pub async fn set_member_roles(db: &SqlitePool, user_id: i64, roles: &[i64]) -> Result<()> {
+    let mut tx = db.begin().await?;
+    sqlx::query("DELETE FROM member_roles WHERE user_id = ?").bind(user_id).execute(&mut *tx).await?;
+    for r in roles {
+        // Ignora cargos que não existem
+        sqlx::query("INSERT OR IGNORE INTO member_roles (user_id, role_id) SELECT ?, id FROM roles WHERE id = ?")
+            .bind(user_id)
+            .bind(r)
+            .execute(&mut *tx)
+            .await?;
+    }
+    tx.commit().await?;
+    Ok(())
 }
 
 // ---------- Usuários ----------
@@ -222,6 +336,35 @@ pub async fn create_invite(
     Ok(code)
 }
 
+/// Convites que ainda valem (não expirados nem esgotados), mais novos primeiro.
+pub async fn active_invites(db: &SqlitePool) -> Result<Vec<InviteInfo>> {
+    let rows = sqlx::query(
+        "SELECT i.code, u.display_name, i.created_at, i.expires_at, i.max_uses, i.uses
+         FROM invites i LEFT JOIN users u ON u.id = i.created_by
+         WHERE (i.max_uses IS NULL OR i.uses < i.max_uses) AND (i.expires_at IS NULL OR i.expires_at > ?)
+         ORDER BY i.created_at DESC",
+    )
+    .bind(now_ms())
+    .fetch_all(db)
+    .await?;
+    Ok(rows
+        .iter()
+        .map(|r| InviteInfo {
+            code: r.get("code"),
+            created_by: r.get("display_name"),
+            created_at: r.get("created_at"),
+            expires_at: r.get("expires_at"),
+            max_uses: r.get("max_uses"),
+            uses: r.get("uses"),
+        })
+        .collect())
+}
+
+pub async fn revoke_invite(db: &SqlitePool, code: &str) -> Result<()> {
+    sqlx::query("DELETE FROM invites WHERE code = ?").bind(code).execute(db).await?;
+    Ok(())
+}
+
 pub async fn is_banned(db: &SqlitePool, pk: &PublicKey) -> Result<bool> {
     Ok(sqlx::query("SELECT 1 FROM bans WHERE public_key = ?").bind(pk.0.as_slice()).fetch_optional(db).await?.is_some())
 }
@@ -288,6 +431,58 @@ pub async fn channels(db: &SqlitePool, viewer: i64, admin: bool) -> Result<Vec<C
             last_message_id: r.get("last_id"),
         })
         .collect())
+}
+
+pub async fn create_channel(db: &SqlitePool, name: &str, kind: ChannelKind) -> Result<i64> {
+    let row = sqlx::query(
+        "INSERT INTO channels (name, kind, position, created_at)
+         VALUES (?, ?, (SELECT COALESCE(MAX(position), 0) + 1 FROM channels), ?) RETURNING id",
+    )
+    .bind(name)
+    .bind(if kind == ChannelKind::Voice { "voice" } else { "text" })
+    .bind(now_ms())
+    .fetch_one(db)
+    .await?;
+    Ok(row.get("id"))
+}
+
+pub async fn rename_channel(db: &SqlitePool, id: i64, name: &str) -> Result<bool> {
+    let r = sqlx::query("UPDATE channels SET name = ? WHERE id = ?").bind(name).bind(id).execute(db).await?;
+    Ok(r.rows_affected() > 0)
+}
+
+/// Apaga o canal e as mensagens dele.
+pub async fn delete_channel(db: &SqlitePool, id: i64) -> Result<()> {
+    sqlx::query("DELETE FROM channels WHERE id = ?").bind(id).execute(db).await?;
+    Ok(())
+}
+
+pub async fn count_channels(db: &SqlitePool, kind: Option<ChannelKind>) -> Result<i64> {
+    let row = match kind {
+        None => sqlx::query("SELECT COUNT(*) AS n FROM channels").fetch_one(db).await?,
+        Some(k) => {
+            sqlx::query("SELECT COUNT(*) AS n FROM channels WHERE kind = ?")
+                .bind(if k == ChannelKind::Voice { "voice" } else { "text" })
+                .fetch_one(db)
+                .await?
+        }
+    };
+    Ok(row.get("n"))
+}
+
+/// Nova ordem. Ids que não existem são ignorados; os que faltam vão para o fim.
+pub async fn reorder_channels(db: &SqlitePool, ids: &[i64]) -> Result<()> {
+    let mut tx = db.begin().await?;
+    sqlx::query("UPDATE channels SET position = position + 100000").execute(&mut *tx).await?;
+    for (pos, id) in ids.iter().enumerate() {
+        sqlx::query("UPDATE channels SET position = ? WHERE id = ?")
+            .bind(pos as i64)
+            .bind(id)
+            .execute(&mut *tx)
+            .await?;
+    }
+    tx.commit().await?;
+    Ok(())
 }
 
 pub async fn channel_kind(db: &SqlitePool, id: i64) -> Result<Option<ChannelKind>> {

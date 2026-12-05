@@ -1,4 +1,4 @@
-import { ServerItem, ChannelItem, MessageItem, MemberItem, VoiceParticipant, BanItem } from "components.slint";
+import { ServerItem, ChannelItem, MessageItem, MemberItem, VoiceParticipant, BanItem, RoleItem, InviteItem } from "components.slint";
 
 // Estado compartilhado entre a interface e o Rust.
 export global AppState {
@@ -11,7 +11,7 @@ export global AppState {
     in property <[VoiceParticipant]> participants;
 
     // Navegação
-    in-out property <string> page: "home";          // home | server | profile
+    in-out property <string> page: "home";          // home | server | profile | settings
     in-out property <string> previous-page: "home";
     in-out property <int> current-server: -1;
     in-out property <int> current-channel: -1;
@@ -25,6 +25,28 @@ export global AppState {
     in-out property <string> dialog: "";            // "" | create | join | logout | invite | delete-message | delete-server
     in property <bool> server-hosted: false;         // o servidor aberto roda neste app
     in property <bool> server-owner: false;          // sou o dono do servidor aberto
+    // O que eu posso fazer no servidor aberto (pelos meus cargos)
+    in property <bool> can-ban: false;
+    in property <bool> can-settings: false;          // abre "Configurações do servidor"
+    in property <bool> can-manage-server: false;     // geral, ícone, convites
+    in property <bool> can-manage-channels: false;
+
+    // Configurações do servidor (página "settings")
+    in-out property <string> settings-tab: "geral";  // geral | canais | cargos | convites | hospedagem
+    in-out property <string> settings-name;
+    in-out property <string> settings-description;
+    in-out property <bool> settings-locked: false;
+    in-out property <bool> settings-everyone-invite: true;
+    in-out property <int> settings-retention: 0;     // 0 = sempre, 1 = 1 ano, 2 = 6 meses, 3 = 30 dias
+    in property <image> server-icon;
+    in property <bool> server-has-icon: false;
+    in property <[RoleItem]> roles;
+    in property <[InviteItem]> invites;
+    in property <bool> invites-loading: false;
+    in property <bool> host-paused: false;
+    in property <string> host-detail;                // "Porta 7777 · ligado"
+    in-out property <int> pending-channel: -1;
+    in-out property <string> pending-channel-name;
 
     // Convites
     in-out property <string> invite-text;            // convite gerado (npc://...)
@@ -53,8 +75,8 @@ export global AppState {
     in-out property <bool> muted: false;
     in-out property <bool> deafened: false;
     in-out property <bool> sharing: false;
-    in-out property <bool> call-minimized: false;
-    in-out property <bool> options-open: false;      // seção "Opções" do servidor aberta    // call aberta, mas só a janelinha no canto
+    in-out property <bool> call-minimized: false;    // call aberta, mas só a janelinha no canto
+    in-out property <bool> options-open: false;      // seção "Opções" do servidor aberta
     in property <bool> force-muted: false;           // um admin me mutou na call
 
     // Eu (perfil)
@@ -101,6 +123,24 @@ export global AppState {
     callback open-bans();
     callback unban(string);                          // chave pública (hex)
     callback load-older();
+    // Configurações do servidor
+    callback open-settings();
+    callback save-server-settings();                 // usa settings-*
+    callback pick-icon();
+    callback remove-icon();
+    callback create-channel(string, string);         // nome, "text" | "voice"
+    callback rename-channel(int, string);
+    callback delete-channel(int);
+    callback move-channel(int, int);                 // id, -1 = subir, +1 = descer
+    callback create-role(string);
+    callback update-role(int, string, color, int);   // id, nome, cor, permissões
+    callback delete-role(int);
+    callback set-member-role(int, int, bool);        // membro, cargo, tem?
+    callback list-invites();
+    callback revoke-invite(string);
+    callback toggle-host-pause();
+    callback export-backup();
+    callback restore-backup();
     callback net-poll();                             // o Rust avisa que chegaram eventos da rede
     callback login(string, string, string);          // usuário, senha, confirmação
     callback logged-in-done();                       // chamado pelo Rust ao terminar o login

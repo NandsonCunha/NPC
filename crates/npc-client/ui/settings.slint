@@ -1,0 +1,483 @@
+import { Theme } from "theme.slint";
+import { AppState } from "state.slint";
+import { Avatar, Icon, IconButton, Button, Field, Segmented, Switch, NavItem, SectionTitle, RoleItem, ChannelItem } from "components.slint";
+
+// Configurações do servidor: Geral · Canais · Cargos · Convites · Hospedagem
+
+component Card inherits Rectangle {
+    in property <string> title;
+    in property <string> subtitle;
+    border-radius: 12px;
+    background: Theme.panel;
+    VerticalLayout {
+        padding: 20px;
+        spacing: 12px;
+        Text { text: title; font-size: 16px; font-weight: 700; color: Theme.text; }
+        if subtitle != "": Text { text: subtitle; color: Theme.text-muted; wrap: word-wrap; font-size: 13px; }
+        @children
+    }
+}
+
+component Row inherits HorizontalLayout {
+    in property <string> label;
+    in property <string> hint;
+    spacing: 12px;
+    VerticalLayout {
+        alignment: center;
+        horizontal-stretch: 1;
+        Text { text: label; color: Theme.text; font-weight: 600; }
+        if hint != "": Text { text: hint; color: Theme.text-faint; font-size: Theme.font-small; wrap: word-wrap; }
+    }
+    @children
+}
+
+// Um canal na lista: nome editável (Enter salva), subir, descer, apagar
+component ChannelRow inherits Rectangle {
+    in property <ChannelItem> c;
+    in property <bool> first;
+    in property <bool> last;
+    height: 46px;
+    HorizontalLayout {
+        spacing: 8px;
+        Icon {
+            y: (parent.height - self.height) / 2;
+            source: c.kind == "voice" ? @image-url("icons/volume.svg") : @image-url("icons/hash.svg");
+            width: 18px;
+            height: 18px;
+            tint: Theme.text-faint;
+        }
+        name := Field {
+            y: (parent.height - self.height) / 2;
+            horizontal-stretch: 1;
+            text: c.name;
+            accepted(t) => { AppState.rename-channel(c.id, t); }
+        }
+        if name.text != c.name: Button {
+            y: (parent.height - self.height) / 2;
+            text: "Salvar";
+            primary: true;
+            clicked => { AppState.rename-channel(c.id, name.text); }
+        }
+        IconButton {
+            y: (parent.height - self.height) / 2;
+            size: 32px;
+            icon: @image-url("icons/chevron-up.svg");
+            tooltip: "Subir";
+            opacity: first ? 0.3 : 1;
+            clicked => { if !first { AppState.move-channel(c.id, -1); } }
+        }
+        IconButton {
+            y: (parent.height - self.height) / 2;
+            size: 32px;
+            icon: @image-url("icons/chevron-down.svg");
+            tooltip: "Descer";
+            opacity: last ? 0.3 : 1;
+            clicked => { if !last { AppState.move-channel(c.id, 1); } }
+        }
+        IconButton {
+            y: (parent.height - self.height) / 2;
+            size: 32px;
+            icon: @image-url("icons/trash.svg");
+            tooltip: "Apagar canal";
+            clicked => {
+                AppState.pending-channel = c.id;
+                AppState.pending-channel-name = c.name;
+                AppState.dialog = "delete-channel";
+            }
+        }
+    }
+}
+
+// Criar canal: campo + botão
+component NewChannel inherits HorizontalLayout {
+    in property <string> kind;
+    spacing: 8px;
+    f := Field {
+        horizontal-stretch: 1;
+        placeholder: kind == "voice" ? "Nome do novo canal de voz" : "Nome do novo canal de texto";
+        accepted(t) => { if t != "" { AppState.create-channel(t, kind); f.text = ""; } }
+    }
+    Button {
+        text: "Criar";
+        has-icon: true;
+        icon: @image-url("icons/plus.svg");
+        enabled: f.text != "";
+        clicked => { AppState.create-channel(f.text, kind); f.text = ""; }
+    }
+}
+
+// Um cargo: nome, cor e permissões (cada mudança já salva)
+component RoleCard inherits Rectangle {
+    in property <RoleItem> r;
+    property <[{label: string, hint: string, bit: int}]> perms: [
+        { label: "Convidar pessoas", hint: "Criar convites (vale mesmo se \"todos podem convidar\" estiver desligado)", bit: 1 },
+        { label: "Apagar mensagens dos outros", hint: "", bit: 2 },
+        { label: "Silenciar no chat", hint: "E ver as mensagens de quem está silenciado", bit: 4 },
+        { label: "Expulsar", hint: "", bit: 8 },
+        { label: "Banir e desbanir", hint: "", bit: 16 },
+        { label: "Mutar e tirar da call", hint: "", bit: 32 },
+        { label: "Gerenciar canais", hint: "Criar, renomear, reordenar e apagar", bit: 64 },
+        { label: "Gerenciar o servidor", hint: "Nome, ícone, trancar, convites ativos, tempo de guardar mensagens", bit: 128 },
+    ];
+    property <[color]> swatches: [#7aa2f7, #bb9af7, #73daca, #9ece6a, #e0af68, #ff9e64, #f7768e, #2ac3de];
+
+    function has(bit: int) -> bool { return mod(floor(r.perms / bit), 2) == 1; }
+
+    border-radius: 10px;
+    background: Theme.elevated;
+    VerticalLayout {
+        padding: 14px;
+        spacing: 10px;
+        HorizontalLayout {
+            spacing: 8px;
+            Rectangle {
+                y: (parent.height - self.height) / 2;
+                width: 14px;
+                height: 14px;
+                border-radius: 7px;
+                background: r.color;
+            }
+            name := Field {
+                horizontal-stretch: 1;
+                text: r.name;
+                accepted(t) => { AppState.update-role(r.id, t, r.color, r.perms); }
+            }
+            if name.text != r.name: Button {
+                text: "Salvar";
+                primary: true;
+                clicked => { AppState.update-role(r.id, name.text, r.color, r.perms); }
+            }
+            IconButton {
+                y: (parent.height - self.height) / 2;
+                size: 34px;
+                icon: @image-url("icons/trash.svg");
+                tooltip: "Apagar cargo";
+                clicked => { AppState.delete-role(r.id); }
+            }
+        }
+        HorizontalLayout {
+            spacing: 8px;
+            alignment: start;
+            for c in swatches: Rectangle {
+                width: 24px;
+                height: 24px;
+                border-radius: 12px;
+                background: c;
+                border-width: c == r.color ? 3px : 0px;
+                border-color: Theme.text;
+                TouchArea {
+                    mouse-cursor: pointer;
+                    clicked => { AppState.update-role(r.id, r.name, c, r.perms); }
+                }
+            }
+        }
+        for p in perms: Row {
+            label: p.label;
+            hint: p.hint;
+            Switch {
+                y: (parent.height - self.height) / 2;
+                checked: has(p.bit);
+                toggled(on) => { AppState.update-role(r.id, r.name, r.color, on ? r.perms + p.bit : r.perms - p.bit); }
+            }
+        }
+    }
+}
+
+export component SettingsPage inherits Rectangle {
+    background: Theme.surface;
+
+    HorizontalLayout {
+        // Abas
+        VerticalLayout {
+            width: 220px;
+            padding: 20px;
+            padding-right: 8px;
+            spacing: 4px;
+            alignment: start;
+            NavItem {
+                label: "Voltar";
+                icon: @image-url("icons/arrow-left.svg");
+                has-icon: true;
+                clicked => { AppState.page = "server"; }
+            }
+            Rectangle { height: 12px; }
+            SectionTitle { text: "CONFIGURAÇÕES"; }
+            Rectangle { height: 4px; }
+            if AppState.can-manage-server: NavItem {
+                label: "Geral";
+                icon: @image-url("icons/settings.svg");
+                has-icon: true;
+                active: AppState.settings-tab == "geral";
+                clicked => { AppState.settings-tab = "geral"; }
+            }
+            if AppState.can-manage-channels: NavItem {
+                label: "Canais";
+                icon: @image-url("icons/hash.svg");
+                has-icon: true;
+                active: AppState.settings-tab == "canais";
+                clicked => { AppState.settings-tab = "canais"; }
+            }
+            if AppState.server-owner: NavItem {
+                label: "Cargos";
+                icon: @image-url("icons/users.svg");
+                has-icon: true;
+                active: AppState.settings-tab == "cargos";
+                clicked => { AppState.settings-tab = "cargos"; }
+            }
+            if AppState.can-manage-server: NavItem {
+                label: "Convites";
+                icon: @image-url("icons/link.svg");
+                has-icon: true;
+                active: AppState.settings-tab == "convites";
+                clicked => { AppState.settings-tab = "convites"; AppState.list-invites(); }
+            }
+            if AppState.server-hosted && AppState.server-owner: NavItem {
+                label: "Hospedagem";
+                icon: @image-url("icons/monitor.svg");
+                has-icon: true;
+                active: AppState.settings-tab == "hospedagem";
+                clicked => { AppState.settings-tab = "hospedagem"; }
+            }
+        }
+
+        Flickable {
+            horizontal-stretch: 1;
+            content-height: page.preferred-height;
+            page := VerticalLayout {
+                width: parent.width;
+                alignment: start;
+                padding: 28px;
+                padding-left: 12px;
+                spacing: 16px;
+
+                Text {
+                    text: AppState.servers[AppState.current-server].name;
+                    font-size: 22px;
+                    font-weight: 700;
+                    color: Theme.teal;
+                    overflow: elide;
+                }
+
+                // ---------- Geral ----------
+                if AppState.settings-tab == "geral": VerticalLayout {
+                    spacing: 16px;
+                    max-width: 720px;
+                    Card {
+                        title: "Ícone, nome e descrição";
+                        HorizontalLayout {
+                            spacing: 16px;
+                            Avatar {
+                                size: 72px;
+                                square: true;
+                                initials: AppState.servers[AppState.current-server].initials;
+                                tint: AppState.servers[AppState.current-server].color;
+                                picture: AppState.server-icon;
+                                has-picture: AppState.server-has-icon;
+                            }
+                            VerticalLayout {
+                                alignment: center;
+                                spacing: 8px;
+                                HorizontalLayout {
+                                    spacing: 8px;
+                                    alignment: start;
+                                    Button {
+                                        text: "Trocar ícone";
+                                        has-icon: true;
+                                        icon: @image-url("icons/pencil.svg");
+                                        clicked => { AppState.pick-icon(); }
+                                    }
+                                    if AppState.server-has-icon: Button {
+                                        text: "Remover";
+                                        clicked => { AppState.remove-icon(); }
+                                    }
+                                }
+                                Text {
+                                    text: "PNG, JPEG ou WebP. O NPC reduz para 128×128.";
+                                    color: Theme.text-faint;
+                                    font-size: Theme.font-small;
+                                }
+                            }
+                        }
+                        Text { text: "Nome"; color: Theme.text-muted; font-size: 13px; }
+                        Field { text <=> AppState.settings-name; placeholder: "Nome do servidor"; }
+                        Text { text: "Descrição"; color: Theme.text-muted; font-size: 13px; }
+                        Field { text <=> AppState.settings-description; placeholder: "Opcional (ex.: Jogatina de toda sexta)"; }
+                    }
+                    Card {
+                        title: "Quem entra";
+                        Row {
+                            label: "Trancar o servidor";
+                            hint: "Ninguém novo entra, nem com convite. Quem já é membro continua entrando normalmente.";
+                            Switch {
+                                y: (parent.height - self.height) / 2;
+                                checked <=> AppState.settings-locked;
+                            }
+                        }
+                        Row {
+                            label: "Todos podem convidar";
+                            hint: "Desligado: só o dono e os cargos com a permissão \"Convidar pessoas\".";
+                            Switch {
+                                y: (parent.height - self.height) / 2;
+                                checked <=> AppState.settings-everyone-invite;
+                            }
+                        }
+                    }
+                    Card {
+                        title: "Guardar mensagens";
+                        subtitle: "Mensagens mais velhas que isso são apagadas do servidor para sempre (a limpeza roda a cada hora).";
+                        Segmented {
+                            options: ["Para sempre", "1 ano", "6 meses", "30 dias"];
+                            current <=> AppState.settings-retention;
+                        }
+                    }
+                    HorizontalLayout {
+                        alignment: end;
+                        Button {
+                            text: "Salvar alterações";
+                            primary: true;
+                            clicked => { AppState.save-server-settings(); }
+                        }
+                    }
+                }
+
+                // ---------- Canais ----------
+                if AppState.settings-tab == "canais": VerticalLayout {
+                    spacing: 16px;
+                    max-width: 720px;
+                    Card {
+                        title: "Canais de texto";
+                        subtitle: "Enter salva o nome novo. Apagar um canal apaga as mensagens dele.";
+                        for c[i] in AppState.text-channels: ChannelRow {
+                            c: c;
+                            first: i == 0;
+                            last: i == AppState.text-channels.length - 1;
+                        }
+                        NewChannel { kind: "text"; }
+                    }
+                    Card {
+                        title: "Canais de voz";
+                        for c[i] in AppState.voice-channels: ChannelRow {
+                            c: c;
+                            first: i == 0;
+                            last: i == AppState.voice-channels.length - 1;
+                        }
+                        NewChannel { kind: "voice"; }
+                    }
+                }
+
+                // ---------- Cargos ----------
+                if AppState.settings-tab == "cargos": VerticalLayout {
+                    spacing: 16px;
+                    max-width: 720px;
+                    Card {
+                        title: "Cargos";
+                        subtitle: "Dê cargos às pessoas pelo menu ⋯ na lista de membros. O dono sempre pode tudo; quem tem cargo de moderação só pode ser moderado pelo dono.";
+                        for r in AppState.roles: RoleCard { r: r; }
+                        if AppState.roles.length == 0: Text {
+                            text: "Nenhum cargo ainda. Que tal um \"Moderador\"?";
+                            color: Theme.text-faint;
+                        }
+                        HorizontalLayout {
+                            spacing: 8px;
+                            nr := Field {
+                                horizontal-stretch: 1;
+                                placeholder: "Nome do novo cargo (ex.: Moderador)";
+                                accepted(t) => { if t != "" { AppState.create-role(t); nr.text = ""; } }
+                            }
+                            Button {
+                                text: "Criar cargo";
+                                primary: true;
+                                enabled: nr.text != "";
+                                clicked => { AppState.create-role(nr.text); nr.text = ""; }
+                            }
+                        }
+                    }
+                }
+
+                // ---------- Convites ----------
+                if AppState.settings-tab == "convites": VerticalLayout {
+                    spacing: 16px;
+                    max-width: 720px;
+                    Card {
+                        title: "Convites ativos";
+                        subtitle: "Convites que ainda funcionam. Cancelar não tira quem já entrou.";
+                        if AppState.invites-loading: Text { text: "Carregando..."; color: Theme.text-faint; }
+                        if !AppState.invites-loading && AppState.invites.length == 0: Text {
+                            text: "Nenhum convite ativo.";
+                            color: Theme.text-faint;
+                        }
+                        for inv in AppState.invites: Rectangle {
+                            height: 54px;
+                            border-radius: 8px;
+                            background: Theme.elevated;
+                            HorizontalLayout {
+                                padding-left: 12px;
+                                padding-right: 8px;
+                                spacing: 12px;
+                                VerticalLayout {
+                                    alignment: center;
+                                    horizontal-stretch: 1;
+                                    Text { text: inv.code; color: Theme.text; font-weight: 700; font-family: "monospace"; }
+                                    Text {
+                                        text: (inv.by != "" ? "de " + inv.by + " · " : "") + inv.uses + " · " + inv.expires;
+                                        color: Theme.text-faint;
+                                        font-size: Theme.font-small;
+                                        overflow: elide;
+                                    }
+                                }
+                                Button {
+                                    y: (parent.height - self.height) / 2;
+                                    text: "Cancelar";
+                                    danger: true;
+                                    clicked => { AppState.revoke-invite(inv.code); }
+                                }
+                            }
+                        }
+                        HorizontalLayout {
+                            alignment: start;
+                            Button { text: "Atualizar"; clicked => { AppState.list-invites(); } }
+                        }
+                    }
+                }
+
+                // ---------- Hospedagem ----------
+                if AppState.settings-tab == "hospedagem": VerticalLayout {
+                    spacing: 16px;
+                    max-width: 720px;
+                    Card {
+                        title: "Servidor neste PC";
+                        subtitle: "Pausado, ninguém consegue entrar nem conversar até você ligar de novo. Fechar o NPC também desliga o servidor.";
+                        Row {
+                            label: AppState.host-paused ? "Pausado" : "Ligado";
+                            hint: AppState.host-detail;
+                            Button {
+                                y: (parent.height - self.height) / 2;
+                                text: AppState.host-paused ? "Ligar servidor" : "Pausar servidor";
+                                primary: AppState.host-paused;
+                                clicked => { AppState.toggle-host-pause(); }
+                            }
+                        }
+                    }
+                    Card {
+                        title: "Backup";
+                        subtitle: "Um arquivo com tudo: mensagens, membros, canais, cargos e a chave do servidor. Serve para levar o servidor para outro PC ou recuperar depois de formatar (os convites continuam valendo). Guarde em lugar seguro: quem tiver o arquivo consegue se passar pelo servidor.";
+                        HorizontalLayout {
+                            alignment: start;
+                            Button {
+                                text: "Exportar backup...";
+                                primary: true;
+                                clicked => { AppState.export-backup(); }
+                            }
+                        }
+                        Text {
+                            text: "Para restaurar: Servidores → Criar servidor → Restaurar de um backup.";
+                            color: Theme.text-faint;
+                            font-size: Theme.font-small;
+                            wrap: word-wrap;
+                        }
+                    }
+                }
+            }
+        }
+    }
+}

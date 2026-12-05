@@ -5,7 +5,36 @@ use npc_common::protocol::ChannelKind;
 use slint::{Color, ComponentHandle, ModelRc, SharedString, VecModel};
 
 use crate::util::{color_for, format_time, initials};
-use crate::{AppState, AppWindow, ChannelItem, MemberItem, MessageItem, ServerItem, VoiceParticipant};
+use crate::{AppState, AppWindow, ChannelItem, MemberItem, MessageItem, RoleItem, ServerItem, VoiceParticipant};
+use npc_common::protocol::perm;
+
+thread_local! {
+    /// Ícones já decodificados, por servidor (só decodifica de novo se o PNG mudar).
+    static ICONS: std::cell::RefCell<std::collections::HashMap<u64, (Vec<u8>, slint::Image)>> = Default::default();
+}
+
+/// Ícone do servidor como imagem da interface (PNG → RGBA).
+pub fn server_icon(s: &ServerConn) -> Option<slint::Image> {
+    let png = s.info.icon.as_ref()?;
+    ICONS.with(|c| {
+        let mut c = c.borrow_mut();
+        if let Some((bytes, img)) = c.get(&s.id)
+            && bytes == png
+        {
+            return Some(img.clone());
+        }
+        let rgba = image::load_from_memory(png).ok()?.to_rgba8();
+        let buf =
+            slint::SharedPixelBuffer::<slint::Rgba8Pixel>::clone_from_slice(rgba.as_raw(), rgba.width(), rgba.height());
+        let img = slint::Image::from_rgba8(buf);
+        c.insert(s.id, (png.clone(), img.clone()));
+        Some(img)
+    })
+}
+
+fn rgb_color(c: u32) -> Color {
+    Color::from_rgb_u8((c >> 16) as u8, (c >> 8) as u8, c as u8)
+}
 
 /// Mensagens seguidas da mesma pessoa, com menos de 5 min entre elas, ficam agrupadas.
 const GROUP_WINDOW_MS: i64 = 5 * 60_000;
@@ -30,6 +59,8 @@ fn server_item(s: &ServerConn) -> ServerItem {
         online: s.members.iter().filter(|m| m.online).count() as i32,
         unread: s.any_unread(),
         status: s.status.key().into(),
+        has_icon: s.info.icon.is_some(),
+        icon: server_icon(s).unwrap_or_default(),
     }
 }
 
@@ -51,16 +82,35 @@ fn channel_items(s: &ServerConn, kind: ChannelKind) -> Vec<ChannelItem> {
 fn member_items(s: &ServerConn, me: &Me) -> Vec<MemberItem> {
     let my_id = s.me.as_ref().map(|u| u.id);
     let owner = s.i_am_owner();
+    let sees_muted = s.can(perm::MUTE_MEMBERS);
     let mut list: Vec<MemberItem> = s
         .members
         .iter()
         .map(|m| {
             let mine = Some(m.id) == my_id;
             let name = if mine { me.name } else { m.display_name.as_str() };
+            let (can_mute, can_kick, can_ban) = (
+                s.can_moderate(m.id, perm::MUTE_MEMBERS),
+                s.can_moderate(m.id, perm::KICK),
+                s.can_moderate(m.id, perm::BAN),
+            );
+            let can_roles = owner && !mine && !s.info.roles.is_empty();
+            // Cargo mostrado: o primeiro que a pessoa tem (na ordem do servidor)
+            let role = s.info.roles.iter().find(|r| m.roles.contains(&r.id));
             MemberItem {
                 id: m.id as i32,
-                can_moderate: owner && !mine && !m.is_owner,
-                muted: owner && m.muted_until.is_some_and(|t| t > chrono::Local::now().timestamp_millis()),
+                can_moderate: can_mute || can_kick || can_ban || can_roles,
+                can_mute,
+                can_kick,
+                can_ban,
+                can_roles,
+                role_flags: model(s.info.roles.iter().map(|r| m.roles.contains(&r.id)).collect()),
+                role_color: match role {
+                    _ if m.is_owner => crate::util::rgb(0x73daca),
+                    Some(r) => rgb_color(r.color),
+                    None => crate::util::rgb(0x73daca),
+                },
+                muted: sees_muted && m.muted_until.is_some_and(|t| t > chrono::Local::now().timestamp_millis()),
                 name: name.into(),
                 initials: initials(name).into(),
                 color: if mine { me.color } else { color_for(&m.public_key) },
@@ -71,7 +121,7 @@ fn member_items(s: &ServerConn, me: &Me) -> Vec<MemberItem> {
                 } else {
                     "online".into()
                 },
-                role: if m.is_owner { "Dono" } else { "" }.into(),
+                role: if m.is_owner { "Dono".into() } else { role.map(|r| r.name.as_str()).unwrap_or("").into() },
                 in_voice: s.voice.iter().any(|v| v.user_id == m.id),
             }
         })
@@ -83,7 +133,6 @@ fn member_items(s: &ServerConn, me: &Me) -> Vec<MemberItem> {
 
 fn message_items(s: &ServerConn, channel: i64, me: &Me) -> Vec<MessageItem> {
     let my_id = s.me.as_ref().map(|u| u.id);
-    let owner = s.i_am_owner();
     let Some(msgs) = s.messages.get(&channel) else { return vec![] };
     let mut out = Vec::with_capacity(msgs.len());
     let mut prev: Option<(i64, i64)> = None; // (autor, horário)
@@ -103,8 +152,8 @@ fn message_items(s: &ServerConn, channel: i64, me: &Me) -> Vec<MessageItem> {
         out.push(MessageItem {
             id: m.id as i32,
             can_edit: mine,
-            can_delete: mine || owner,
-            hidden: m.hidden && owner,
+            can_delete: mine || s.can(perm::MANAGE_MESSAGES),
+            hidden: m.hidden && s.can(perm::MUTE_MEMBERS),
             author: name.as_str().into(),
             initials: initials(&name).into(),
             color,
@@ -129,7 +178,6 @@ pub fn voice_participants(
     prefs: &npc_client::data::VoicePrefs,
 ) -> Vec<VoiceParticipant> {
     let my_id = s.me.as_ref().map(|u| u.id);
-    let owner = s.i_am_owner();
     let mut out: Vec<VoiceParticipant> = s
         .voice
         .iter()
@@ -150,7 +198,7 @@ pub fn voice_participants(
                 forced: v.forced,
                 volume,
                 local_muted,
-                can_moderate: owner && !mine,
+                can_moderate: !mine && s.can_moderate(v.user_id, perm::VOICE_MODERATE),
                 initials: initials(&name).into(),
                 name: name.into(),
                 color,
@@ -182,6 +230,24 @@ pub fn refresh(ui: &AppWindow, data: &AppData, me: &Me) {
     app.set_members(model(member_items(s, me)));
     app.set_server_hosted(s.hosted.is_some());
     app.set_server_owner(s.i_am_owner());
+    app.set_can_ban(s.can(perm::BAN));
+    app.set_can_settings(s.can_open_settings() || s.hosted.is_some());
+    app.set_can_manage_server(s.can(perm::MANAGE_SERVER));
+    app.set_can_manage_channels(s.can(perm::MANAGE_CHANNELS));
+    app.set_server_has_icon(s.info.icon.is_some());
+    app.set_server_icon(server_icon(s).unwrap_or_default());
+    app.set_roles(model(
+        s.info
+            .roles
+            .iter()
+            .map(|r| RoleItem {
+                id: r.id as i32,
+                name: r.name.as_str().into(),
+                color: rgb_color(r.color),
+                perms: r.permissions as i32,
+            })
+            .collect(),
+    ));
     app.set_server_status(s.status.key().into());
     app.set_server_status_detail(s.status.detail().into());
 

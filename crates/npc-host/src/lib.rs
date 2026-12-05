@@ -5,6 +5,7 @@
 //! - `host.crt`  → certificado TLS autoassinado (o fingerprint dele vai nos convites)
 //! - `host.key`  → chave privada do certificado (permissão 600)
 
+pub mod backup;
 pub mod db;
 pub mod firewall;
 pub mod server;
@@ -135,8 +136,25 @@ pub async fn start(dir: &Path, bind: SocketAddr) -> Result<Running> {
     let fingerprint = cert_fingerprint(&cert);
     let endpoint = net::server_endpoint(bind, &cert, &key)?;
     let local_addr = endpoint.local_addr()?;
-    let hub = Hub::new(pool, fingerprint, owner);
-    let task = tokio::spawn(server::serve(endpoint.clone(), hub.clone()));
+    let hub = Hub::new(pool.clone(), fingerprint, owner);
+    let serve = server::serve(endpoint.clone(), hub.clone());
+    // Apaga mensagens mais velhas que o tempo configurado: ao ligar e depois a cada hora
+    let task = tokio::spawn(async move {
+        let retention = async move {
+            loop {
+                match db::apply_retention(&pool).await {
+                    Ok(n) if n > 0 => tracing::info!("{n} mensagens antigas apagadas"),
+                    Err(e) => tracing::warn!("limpeza de mensagens antigas falhou: {e:#}"),
+                    _ => {}
+                }
+                tokio::time::sleep(std::time::Duration::from_secs(3600)).await;
+            }
+        };
+        tokio::select! {
+            _ = serve => {}
+            _ = retention => {}
+        }
+    });
     Ok(Running { hub, endpoint, local_addr, fingerprint, task, upnp: None, firewall: None })
 }
 
