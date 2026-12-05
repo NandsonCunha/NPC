@@ -424,45 +424,68 @@ component MembersPanel inherits VerticalLayout {
     }
 
     Rectangle { height: 12px; }
-    SectionTitle { text: "OPÇÕES"; }
-    Rectangle { height: 4px; }
-    NavItem {
-        label: "Convidar pessoas";
-        icon: @image-url("icons/user-plus.svg");
-        has-icon: true;
-        clicked => { AppState.open-invite(); }
+    // Opções: fechadas por padrão (assim não dá para clicar em "Apagar servidor" sem querer)
+    Rectangle {
+        height: 30px;
+        border-radius: 6px;
+        background: opt-ta.has-hover ? Theme.hover : transparent;
+        opt-ta := TouchArea {
+            mouse-cursor: pointer;
+            clicked => { AppState.options-open = !AppState.options-open; }
+        }
+        HorizontalLayout {
+            padding-left: 2px;
+            padding-right: 8px;
+            SectionTitle { text: "OPÇÕES"; vertical-alignment: center; horizontal-stretch: 1; }
+            Icon {
+                y: (parent.height - self.height) / 2;
+                source: AppState.options-open ? @image-url("icons/chevron-up.svg") : @image-url("icons/chevron-down.svg");
+                width: 16px;
+                height: 16px;
+                tint: Theme.text-faint;
+            }
+        }
     }
-    NavItem {
-        label: "Silenciar servidor";
-        icon: @image-url("icons/bell-off.svg");
-        has-icon: true;
-        clicked => { AppState.toast = "Notificações deste servidor silenciadas"; }
-    }
-    NavItem {
-        label: "Configurações do servidor";
-        icon: @image-url("icons/settings.svg");
-        has-icon: true;
-        clicked => { AppState.toast = "Configurações do servidor: em breve"; }
-    }
-    if AppState.server-owner: NavItem {
-        label: "Banidos";
-        icon: @image-url("icons/ban.svg");
-        has-icon: true;
-        clicked => { AppState.open-bans(); }
-    }
-    if !AppState.server-hosted: NavItem {
-        label: "Sair do servidor";
-        icon: @image-url("icons/log-out.svg");
-        has-icon: true;
-        danger: true;
-        clicked => { AppState.leave-server(); }
-    }
-    if AppState.server-hosted: NavItem {
-        label: "Apagar servidor";
-        icon: @image-url("icons/trash.svg");
-        has-icon: true;
-        danger: true;
-        clicked => { AppState.dialog = "delete-server"; }
+    if AppState.options-open: VerticalLayout {
+        spacing: 6px;
+        NavItem {
+            label: "Convidar pessoas";
+            icon: @image-url("icons/user-plus.svg");
+            has-icon: true;
+            clicked => { AppState.open-invite(); }
+        }
+        NavItem {
+            label: "Silenciar servidor";
+            icon: @image-url("icons/bell-off.svg");
+            has-icon: true;
+            clicked => { AppState.toast = "Notificações deste servidor silenciadas"; }
+        }
+        NavItem {
+            label: "Configurações do servidor";
+            icon: @image-url("icons/settings.svg");
+            has-icon: true;
+            clicked => { AppState.toast = "Configurações do servidor: em breve"; }
+        }
+        if AppState.server-owner: NavItem {
+            label: "Banidos";
+            icon: @image-url("icons/ban.svg");
+            has-icon: true;
+            clicked => { AppState.open-bans(); }
+        }
+        if !AppState.server-hosted: NavItem {
+            label: "Sair do servidor";
+            icon: @image-url("icons/log-out.svg");
+            has-icon: true;
+            danger: true;
+            clicked => { AppState.leave-server(); }
+        }
+        if AppState.server-hosted: NavItem {
+            label: "Apagar servidor";
+            icon: @image-url("icons/trash.svg");
+            has-icon: true;
+            danger: true;
+            clicked => { AppState.dialog = "delete-server"; }
+        }
     }
     // Espaço para a janelinha da call minimizada não cobrir as opções
     if AppState.voice-channel >= 0: Rectangle { height: 162px; }

@@ -351,7 +351,11 @@ export component AppWindow inherits Window {
             if AppState.page != "profile" && AppState.current-server < 0: HomeView { horizontal-stretch: 1; }
             if AppState.page != "profile" && AppState.current-server >= 0: ChatView { horizontal-stretch: 1; }
             // Cresce com a janela: 3 pessoas por linha na call
-            if AppState.page != "profile" && AppState.current-server >= 0: RightPanel { width: max(380px, min(620px, root.width * 0.32)); }
+            if AppState.page != "profile" && AppState.current-server >= 0: RightPanel {
+                // Só a call fica larga (3 pessoas por linha); membros e opções mantêm 340px
+                width: AppState.voice-channel >= 0 && AppState.voice-server == AppState.current-server && !AppState.call-minimized
+                    ? max(380px, min(620px, root.width * 0.32)) : 340px;
+            }
         }
     }
 
@@ -361,7 +365,7 @@ export component AppWindow inherits Window {
     // Call minimizada (ou aberta em outro servidor/página): janelinha no canto inferior direito
     if AppState.logged-in && AppState.voice-channel >= 0
         && !(AppState.page == "server" && AppState.current-server == AppState.voice-server && !AppState.call-minimized): MiniCall {
-        width: max(380px, min(620px, root.width * 0.32)) - 32px;
+        width: 308px;
         x: root.width - self.width - 16px;
         y: root.height - self.height - 16px;
     }

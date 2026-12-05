@@ -1326,6 +1326,7 @@ fn main() -> Result<(), slint::PlatformError> {
                 }
                 "profile" => app.invoke_open_profile(),
                 "minimize" => app.set_call_minimized(true),
+                "options" => app.set_options_open(true),
                 "home" => app.invoke_go_home(),
                 "login" => app.set_logged_in(false),
                 "join" => app.set_dialog("join".into()),
