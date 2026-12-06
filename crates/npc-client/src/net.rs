@@ -138,8 +138,8 @@ pub fn removed_reason(m: &ServerMsg) -> Option<String> {
     }
 }
 
-/// Mensagem amigável para um erro de conexão.
-pub fn describe(e: &anyhow::Error) -> String {
+/// Mensagem amigável para um erro de conexão. `addr` = para onde tentei (`ip:porta`).
+pub fn describe(e: &anyhow::Error, addr: &str) -> String {
     if let Some(se) = e.downcast_ref::<ServerError>() {
         return match se.code {
             ErrorCode::Banned => "Você foi banido deste servidor.".into(),
@@ -152,10 +152,23 @@ pub fn describe(e: &anyhow::Error) -> String {
     if text.contains("fingerprint") {
         "O host não é quem o convite diz (fingerprint diferente). Conexão recusada por segurança.".into()
     } else if text.contains("não respondeu") || text.contains("timed out") {
-        "O host não respondeu. Ele está ligado? A porta está liberada?".into()
+        let local = addr.starts_with("127.") || addr.starts_with("[::1]");
+        if local {
+            format!("O servidor deste PC ({addr}) não respondeu. Ele está ligado?")
+        } else {
+            format!(
+                "O host ({addr}) não respondeu. Ele está ligado? A porta está liberada? \
+                 Pela internet, o roteador do host precisa abrir a porta (UPnP) ou vocês usam o Tailscale."
+            )
+        }
     } else {
-        format!("Não consegui conectar: {text}")
+        format!("Não consegui conectar em {addr}: {text}")
     }
+}
+
+/// `ip:porta` do convite, para mostrar nos erros.
+fn invite_addr(i: &Invite) -> String {
+    if i.host.contains(':') { format!("[{}]:{}", i.host, i.port) } else { format!("{}:{}", i.host, i.port) }
 }
 
 struct VoiceIo {
@@ -303,7 +316,7 @@ async fn run(
                 emit(id, NetEvent::Disconnected(reason));
             }
             Err(e) => {
-                let msg = describe(&e);
+                let msg = describe(&e, &invite_addr(&invite));
                 if first_join {
                     emit(id, NetEvent::JoinFailed(msg));
                     return;

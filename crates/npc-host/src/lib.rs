@@ -201,30 +201,31 @@ pub fn invite(address: &str, port: u16, code: &str, fingerprint: [u8; 32]) -> In
 }
 
 /// Liga o host tentando a porta preferida e, se estiver ocupada, as próximas.
-/// Escuta em IPv6+IPv4 (`::`); se não houver IPv6, só IPv4.
+/// Escuta em IPv6+IPv4 (`::`); se o PC não tiver IPv6, só IPv4.
+///
+/// Importante: nunca cai para `0.0.0.0` só porque a porta em `::` está ocupada. No Windows
+/// isso pode dar certo mesmo com outro servidor do NPC na mesma porta, e aí os dois ficam
+/// "na mesma porta": quem conecta por 127.0.0.1 cai no servidor errado.
 pub async fn start_on_free_port(dir: &Path, preferred: u16) -> Result<Running> {
+    let ip = if std::net::UdpSocket::bind("[::]:0").is_ok() { IpAddr::from([0u16; 8]) } else { IpAddr::from([0u8; 4]) };
     let base = if preferred == 0 { npc_common::protocol::DEFAULT_PORT } else { preferred };
     let mut last_err = None;
     // Servidor que já existia: a porta está nos convites dos amigos, então insiste nela
     // por alguns segundos (ex.: o NPC anterior ainda está fechando) antes de trocar.
     if preferred != 0 {
         for _ in 0..8 {
-            for ip in [IpAddr::from([0u16; 8]), IpAddr::from([0u8; 4])] {
-                match start(dir, SocketAddr::new(ip, preferred)).await {
-                    Ok(r) => return Ok(r),
-                    Err(e) => last_err = Some(e),
-                }
+            match start(dir, SocketAddr::new(ip, preferred)).await {
+                Ok(r) => return Ok(r),
+                Err(e) => last_err = Some(e),
             }
             tokio::time::sleep(std::time::Duration::from_millis(500)).await;
         }
     }
     for port in std::iter::once(base).chain(npc_common::protocol::DEFAULT_PORT..npc_common::protocol::DEFAULT_PORT + 20)
     {
-        for ip in [IpAddr::from([0u16; 8]), IpAddr::from([0u8; 4])] {
-            match start(dir, SocketAddr::new(ip, port)).await {
-                Ok(r) => return Ok(r),
-                Err(e) => last_err = Some(e),
-            }
+        match start(dir, SocketAddr::new(ip, port)).await {
+            Ok(r) => return Ok(r),
+            Err(e) => last_err = Some(e),
         }
     }
     Err(last_err.unwrap_or_else(|| anyhow::anyhow!("nenhuma porta livre")))

@@ -38,6 +38,10 @@ shots=(
   "assistindo-tela:server,voice,watch,dark"
   "tela-minimizada:server,voice,watch,chat,dark"
   "escolher-tela:server,voice,share,dark"
+  "compartilhando:server,voice,sharing,dark"
+  "compartilhando-mini:server,voice,sharing,minimize,dark"
+  "compartilhando-e-assistindo:server,voice,sharing,watch,chat,dark"
+  "aviso-de-erro:server,error,dark"
 )
 
 for s in "${shots[@]}"; do

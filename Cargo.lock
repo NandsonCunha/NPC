@@ -3617,7 +3617,7 @@ dependencies = [
 
 [[package]]
 name = "npc-client"
-version = "0.2.1"
+version = "0.2.2"
 dependencies = [
  "anyhow",
  "bytes",
@@ -3640,12 +3640,13 @@ dependencies = [
  "slint-build",
  "tempfile",
  "tokio",
+ "windows",
  "xcap",
 ]
 
 [[package]]
 name = "npc-common"
-version = "0.2.1"
+version = "0.2.2"
 dependencies = [
  "anyhow",
  "argon2",
@@ -3668,7 +3669,7 @@ dependencies = [
 
 [[package]]
 name = "npc-host"
-version = "0.2.1"
+version = "0.2.2"
 dependencies = [
  "anyhow",
  "bytes",

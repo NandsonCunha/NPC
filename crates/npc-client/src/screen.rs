@@ -139,7 +139,18 @@ pub struct Sharer {
     stop: Arc<AtomicBool>,
     need_key: Arc<AtomicBool>,
     state: Arc<Mutex<ShareState>>,
+    /// O que está indo, pequeno (para eu ver o que estou compartilhando).
+    pub preview: Arc<Mutex<Picture>>,
+    warning: Arc<Mutex<Option<String>>>,
 }
+
+/// Sem imagem nenhuma da captura depois disto: algo está errado (avisa a pessoa).
+const NO_IMAGE_WARNING: Duration = Duration::from_secs(5);
+/// Tela parada: reenvia o último quadro neste ritmo (quem começa a assistir vê na hora).
+const IDLE_RESEND: Duration = Duration::from_secs(1);
+/// Lado maior da prévia (2× os 308 px da janelinha, para telas de alta resolução).
+const PREVIEW_MAX: u32 = 616;
+const PREVIEW_EVERY: Duration = Duration::from_millis(250);
 
 impl Sharer {
     /// Abre a escolha de tela do sistema (no Wayland, a janela do KDE/GNOME) e começa.
@@ -150,18 +161,26 @@ impl Sharer {
     pub fn start(out: tokio::sync::mpsc::Sender<Vec<u8>>, need_key: Arc<AtomicBool>, source: Option<Source>) -> Self {
         let stop = Arc::new(AtomicBool::new(false));
         let state = Arc::new(Mutex::new(ShareState::Choosing));
-        let (stop2, key2, state2) = (stop.clone(), need_key.clone(), state.clone());
+        let preview = Arc::new(Mutex::new(Picture::default()));
+        let warning = Arc::new(Mutex::new(None));
+        let ctx = Loop {
+            stop: stop.clone(),
+            need_key: need_key.clone(),
+            state: state.clone(),
+            preview: preview.clone(),
+            warning: warning.clone(),
+        };
         std::thread::Builder::new()
             .name("npc-tela".into())
             .spawn(move || {
-                let end = match capture_loop(&out, &stop2, &key2, &state2, source) {
+                let end = match capture_loop(&out, &ctx, source) {
                     Ok(()) => None,
                     Err(e) => Some(format!("{e:#}")),
                 };
-                *state2.lock().unwrap() = ShareState::Ended(end);
+                *ctx.state.lock().unwrap() = ShareState::Ended(end);
             })
             .expect("thread da tela");
-        Self { stop, need_key, state }
+        Self { stop, need_key, state, preview, warning }
     }
 
     pub fn state(&self) -> ShareState {
@@ -172,6 +191,11 @@ impl Sharer {
     pub fn request_key(&self) {
         self.need_key.store(true, Ordering::Relaxed);
     }
+
+    /// Aviso novo para mostrar (ex.: a captura não manda imagem).
+    pub fn take_warning(&self) -> Option<String> {
+        self.warning.lock().unwrap().take()
+    }
 }
 
 impl Drop for Sharer {
@@ -180,54 +204,105 @@ impl Drop for Sharer {
     }
 }
 
-fn capture_loop(
-    out: &tokio::sync::mpsc::Sender<Vec<u8>>,
-    stop: &AtomicBool,
-    need_key: &AtomicBool,
-    state: &Mutex<ShareState>,
-    source: Option<Source>,
-) -> Result<()> {
+struct Loop {
+    stop: Arc<AtomicBool>,
+    need_key: Arc<AtomicBool>,
+    state: Arc<Mutex<ShareState>>,
+    preview: Arc<Mutex<Picture>>,
+    warning: Arc<Mutex<Option<String>>>,
+}
+
+fn capture_loop(out: &tokio::sync::mpsc::Sender<Vec<u8>>, l: &Loop, source: Option<Source>) -> Result<()> {
     // No Wayland isto abre a janela do sistema para escolher a tela ou a janela
     let capture = Capture::open(source)?;
     let frames = &capture.frames;
-    *state.lock().unwrap() = ShareState::Live;
+    *l.state.lock().unwrap() = ShareState::Live;
 
     let mut enc = FrameEncoder::new()?;
     let interval = Duration::from_secs(1) / FPS;
+    let started = Instant::now();
     let mut next = Instant::now();
+    let mut last: Option<xcap::Frame> = None;
+    let mut last_sent = Instant::now();
+    let mut last_preview: Option<Instant> = None;
+    let mut warned = false;
     let result = loop {
-        if stop.load(Ordering::Relaxed) {
+        if l.stop.load(Ordering::Relaxed) {
             break Ok(());
         }
         // A captura pode vir a 60 quadros/s: pega o mais novo e descarta o resto
-        let mut frame = match frames.recv_timeout(Duration::from_millis(200)) {
-            Ok(f) => f,
-            Err(mpsc::RecvTimeoutError::Timeout) => continue,
+        let fresh = match frames.recv_timeout(Duration::from_millis(200)) {
+            Ok(mut f) => {
+                while let Ok(newer) = frames.try_recv() {
+                    f = newer;
+                }
+                (f.raw.len() >= (f.width * f.height * 4) as usize).then_some(f)
+            }
+            Err(mpsc::RecvTimeoutError::Timeout) => None,
             Err(mpsc::RecvTimeoutError::Disconnected) => break Err(anyhow!("a captura da tela parou")),
         };
-        while let Ok(f) = frames.try_recv() {
-            frame = f;
+        if last.is_none() && fresh.is_none() && !warned && started.elapsed() > NO_IMAGE_WARNING {
+            warned = true;
+            *l.warning.lock().unwrap() = Some(
+                "a captura não está mandando imagem. Se for um jogo em tela cheia, \
+                 tente o modo \"janela sem bordas\" nas opções de vídeo do jogo."
+                    .into(),
+            );
         }
         let now = Instant::now();
-        if now < next {
-            continue;
-        }
+        let frame = match fresh {
+            Some(f) => {
+                if now < next {
+                    last = Some(f);
+                    continue;
+                }
+                last.insert(f)
+            }
+            // Tela parada (a captura só manda quando algo muda): de vez em quando, ou quando
+            // alguém começa a assistir, manda o último quadro de novo
+            None => match last.as_ref() {
+                Some(f) if l.need_key.load(Ordering::Relaxed) || last_sent.elapsed() >= IDLE_RESEND => f,
+                _ => continue,
+            },
+        };
         next = (next + interval).max(now);
-        if frame.raw.len() < (frame.width * frame.height * 4) as usize {
-            continue;
+        if last_preview.is_none_or(|t| t.elapsed() >= PREVIEW_EVERY) {
+            last_preview = Some(now);
+            update_preview(&l.preview, frame);
         }
-        let force = need_key.swap(false, Ordering::Relaxed);
+        let force = l.need_key.swap(false, Ordering::Relaxed);
         if let Some((key, h264)) = enc.encode(&frame.raw, frame.width, frame.height, force)? {
+            last_sent = Instant::now();
             match out.try_send(video_packet::client(key, &h264)) {
                 Ok(()) => {}
                 // Rede atrasada: este quadro se perde, o próximo vai completo
-                Err(tokio::sync::mpsc::error::TrySendError::Full(_)) => need_key.store(true, Ordering::Relaxed),
+                Err(tokio::sync::mpsc::error::TrySendError::Full(_)) => l.need_key.store(true, Ordering::Relaxed),
                 Err(tokio::sync::mpsc::error::TrySendError::Closed(_)) => break Ok(()),
             }
         }
     };
     drop(capture);
     result
+}
+
+/// Reduz o quadro para a prévia (ponto mais próximo: é só para reconhecer o que está indo).
+fn update_preview(preview: &Mutex<Picture>, f: &xcap::Frame) {
+    let (w, h) = (f.width.max(1), f.height.max(1));
+    let s = (PREVIEW_MAX as f32 / w.max(h) as f32).min(1.0);
+    let (pw, ph) = (((w as f32 * s) as u32).max(1), ((h as f32 * s) as u32).max(1));
+    let mut rgba = Vec::with_capacity((pw * ph * 4) as usize);
+    for y in 0..ph {
+        let row = ((y * h / ph) * w) as usize;
+        for x in 0..pw {
+            let i = (row + (x * w / pw) as usize) * 4;
+            rgba.extend_from_slice(&[f.raw[i], f.raw[i + 1], f.raw[i + 2], 255]);
+        }
+    }
+    let mut p = preview.lock().unwrap();
+    p.w = pw;
+    p.h = ph;
+    p.rgba = rgba;
+    p.fresh = true;
 }
 
 /// O que compartilhar.
@@ -325,22 +400,27 @@ impl Drop for Capture {
 }
 
 impl Capture {
+    #[cfg(target_os = "windows")]
+    fn open(source: Option<Source>) -> Result<Self> {
+        let source = match source {
+            Some(s) => s,
+            None => Source::Monitor(primary(&xcap::Monitor::all().map_err(|e| anyhow!("{e}"))?)?.id()?),
+        };
+        wgc::open(source)
+    }
+
+    #[cfg(not(target_os = "windows"))]
     fn open(source: Option<Source>) -> Result<Self> {
         match source {
             Some(Source::Window(id)) => Self::window(id),
-            #[cfg(target_os = "windows")]
-            Some(Source::Monitor(id)) => Self::monitor_windows(Some(id)),
-            #[cfg(target_os = "windows")]
-            None => Self::monitor_windows(None),
-            #[cfg(not(target_os = "windows"))]
             Some(Source::Monitor(id)) => Self::recorder(Some(id)),
             // Wayland: a janela do sistema escolhe
-            #[cfg(not(target_os = "windows"))]
             None => Self::recorder(None),
         }
     }
 
     /// Janela: tira "fotos" dela no ritmo do vídeo (funciona mesmo com outra janela na frente).
+    #[cfg(not(target_os = "windows"))]
     fn window(id: u32) -> Result<Self> {
         let find = move || -> Result<xcap::Window> {
             xcap::Window::all()
@@ -400,27 +480,6 @@ impl Capture {
             })),
         })
     }
-
-    #[cfg(target_os = "windows")]
-    fn monitor_windows(id: Option<u32>) -> Result<Self> {
-        let (out, frames) = mpsc::sync_channel(2);
-        let (reply, answer) = mpsc::channel();
-        win::service()
-            .lock()
-            .unwrap()
-            .send(win::Cmd::Start { monitor: id, out, reply })
-            .map_err(|_| anyhow!("captura parada"))?;
-        answer
-            .recv_timeout(Duration::from_secs(10))
-            .map_err(|_| anyhow!("a captura da tela não respondeu"))?
-            .map_err(|e| anyhow!("{e}"))?;
-        Ok(Self {
-            frames,
-            stop: Some(Box::new(|| {
-                let _ = win::service().lock().unwrap().send(win::Cmd::Stop);
-            })),
-        })
-    }
 }
 
 fn primary(monitors: &[xcap::Monitor]) -> Result<&xcap::Monitor> {
@@ -431,95 +490,228 @@ fn primary(monitors: &[xcap::Monitor]) -> Result<&xcap::Monitor> {
         .ok_or_else(|| anyhow!("nenhuma tela encontrada"))
 }
 
-/// No Windows a captura da `xcap` nunca solta a tela (a thread dela só pausa), e o
-/// Windows não deixa capturar a mesma tela duas vezes. Então uma thread só, que vive
-/// o app inteiro, guarda uma captura por tela e só liga e desliga.
+/// Windows: captura pelo Windows Graphics Capture (o mesmo do OBS e da Barra de Jogo).
+///
+/// A captura antiga (DXGI, da `xcap`) morria calada quando um jogo entrava em tela cheia
+/// (a imagem congelava no que estava antes) e não soltava a tela para compartilhar de novo.
+/// Aqui cada compartilhamento abre e fecha a sua sessão, e a mesma coisa serve para telas e
+/// janelas (inclusive jogos, que pelo jeito antigo saíam pretos).
 #[cfg(target_os = "windows")]
-mod win {
+mod wgc {
     use super::*;
-    use std::collections::HashMap;
-    use std::sync::OnceLock;
+    use windows::Graphics::Capture::{Direct3D11CaptureFramePool, GraphicsCaptureItem};
+    use windows::Graphics::DirectX::Direct3D11::IDirect3DDevice;
+    use windows::Graphics::DirectX::DirectXPixelFormat;
+    use windows::Win32::Foundation::{HMODULE, HWND};
+    use windows::Win32::Graphics::Direct3D::D3D_DRIVER_TYPE_HARDWARE;
+    use windows::Win32::Graphics::Direct3D11::{
+        D3D11_BOX, D3D11_CPU_ACCESS_READ, D3D11_CREATE_DEVICE_BGRA_SUPPORT, D3D11_MAP_READ, D3D11_MAPPED_SUBRESOURCE,
+        D3D11_SDK_VERSION, D3D11_TEXTURE2D_DESC, D3D11_USAGE_STAGING, D3D11CreateDevice, ID3D11Device,
+        ID3D11DeviceContext, ID3D11Resource, ID3D11Texture2D,
+    };
+    use windows::Win32::Graphics::Dxgi::IDXGIDevice;
+    use windows::Win32::Graphics::Gdi::HMONITOR;
+    use windows::Win32::System::WinRT::Direct3D11::{
+        CreateDirect3D11DeviceFromDXGIDevice, IDirect3DDxgiInterfaceAccess,
+    };
+    use windows::Win32::System::WinRT::Graphics::Capture::IGraphicsCaptureItemInterop;
+    use windows::Win32::System::WinRT::{RO_INIT_MULTITHREADED, RoInitialize};
+    use windows::core::{Interface, factory};
 
-    pub enum Cmd {
-        Start { monitor: Option<u32>, out: mpsc::SyncSender<xcap::Frame>, reply: mpsc::Sender<Result<(), String>> },
-        Stop,
+    const FORMAT: DirectXPixelFormat = DirectXPixelFormat::B8G8R8A8UIntNormalized;
+
+    /// Começa a capturar numa thread própria; volta quando a primeira etapa deu certo (ou não).
+    pub fn open(source: Source) -> Result<Capture> {
+        let (tx, frames) = mpsc::sync_channel(2);
+        let stop = Arc::new(AtomicBool::new(false));
+        let (ready_tx, ready) = mpsc::channel::<Result<(), String>>();
+        let stop2 = stop.clone();
+        std::thread::Builder::new().name("npc-captura".into()).spawn(move || {
+            let mut ready_tx = Some(ready_tx);
+            if let Err(e) = run(source, &tx, &stop2, &mut ready_tx) {
+                match ready_tx.take() {
+                    Some(r) => {
+                        let _ = r.send(Err(format!("{e:#}")));
+                    }
+                    // Já estava rodando: quem lê vê o canal fechar e mostra o erro
+                    None => crate::errlog::note(format!("captura da tela parou: {e:#}")),
+                }
+            }
+        })?;
+        ready
+            .recv_timeout(Duration::from_secs(10))
+            .map_err(|_| anyhow!("a captura da tela não respondeu"))?
+            .map_err(|e| anyhow!("não consegui capturar: {e}"))?;
+        Ok(Capture { frames, stop: Some(Box::new(move || stop.store(true, Ordering::Relaxed))) })
     }
 
-    pub fn service() -> &'static Mutex<mpsc::Sender<Cmd>> {
-        static S: OnceLock<Mutex<mpsc::Sender<Cmd>>> = OnceLock::new();
-        S.get_or_init(|| {
-            let (tx, rx) = mpsc::channel();
-            std::thread::Builder::new().name("npc-captura".into()).spawn(move || run(rx)).expect("thread");
-            Mutex::new(tx)
+    /// Os ids da `xcap` no Windows são o HMONITOR/HWND cortado em 32 bits (o Windows garante
+    /// que esses valores cabem em 32 bits com sinal).
+    fn handle(id: u32) -> *mut core::ffi::c_void {
+        id as i32 as isize as *mut core::ffi::c_void
+    }
+
+    fn item(source: Source) -> Result<GraphicsCaptureItem> {
+        let interop = factory::<GraphicsCaptureItem, IGraphicsCaptureItemInterop>()?;
+        Ok(unsafe {
+            match source {
+                Source::Monitor(id) => interop.CreateForMonitor(HMONITOR(handle(id)))?,
+                Source::Window(id) => interop.CreateForWindow(HWND(handle(id)))?,
+            }
         })
     }
 
-    type Rec = (xcap::VideoRecorder, mpsc::Receiver<xcap::Frame>);
-
-    fn open(monitor: Option<u32>) -> Result<(u32, Rec), String> {
-        let ms = xcap::Monitor::all().map_err(|e| e.to_string())?;
-        let m = match monitor {
-            Some(id) => ms.iter().find(|m| m.id().ok() == Some(id)).ok_or("tela não encontrada")?,
-            None => primary(&ms).map_err(|e| e.to_string())?,
-        };
-        let id = m.id().map_err(|e| e.to_string())?;
-        let rec = m
-            .video_recorder_with_options(xcap::VideoRecorderOptions::default().fps(FPS))
-            .map_err(|e| format!("não consegui capturar a tela: {e}"))?;
-        Ok((id, rec))
+    fn d3d_device() -> Result<ID3D11Device> {
+        let mut device = None;
+        unsafe {
+            D3D11CreateDevice(
+                None,
+                D3D_DRIVER_TYPE_HARDWARE,
+                HMODULE::default(),
+                D3D11_CREATE_DEVICE_BGRA_SUPPORT,
+                None,
+                D3D11_SDK_VERSION,
+                Some(&mut device),
+                None,
+                None,
+            )?;
+        }
+        device.ok_or_else(|| anyhow!("sem placa de vídeo para capturar"))
     }
 
-    fn run(cmds: mpsc::Receiver<Cmd>) {
-        let mut recs: HashMap<u32, Rec> = HashMap::new();
-        while let Ok(cmd) = cmds.recv() {
-            let Cmd::Start { monitor, out, reply } = cmd else { continue };
-            // Reaproveita a captura desta tela, se já existir
-            let id = match monitor.filter(|id| recs.contains_key(id)) {
-                Some(id) => id,
-                None => match open(monitor) {
-                    Ok((id, rec)) => {
-                        recs.entry(id).or_insert(rec);
-                        id
-                    }
-                    Err(e) => {
-                        let _ = reply.send(Err(e));
-                        continue;
-                    }
-                },
-            };
-            let (recorder, frames) = &recs[&id];
-            if let Err(e) = recorder.start() {
-                let _ = reply.send(Err(e.to_string()));
-                continue;
+    fn run(
+        source: Source,
+        out: &mpsc::SyncSender<xcap::Frame>,
+        stop: &AtomicBool,
+        ready: &mut Option<mpsc::Sender<Result<(), String>>>,
+    ) -> Result<()> {
+        // WinRT nesta thread (se já estiver, tudo bem)
+        let _ = unsafe { RoInitialize(RO_INIT_MULTITHREADED) };
+        let item = item(source)?;
+        let d3d = d3d_device()?;
+        let ctx = unsafe { d3d.GetImmediateContext()? };
+        let device: IDirect3DDevice =
+            unsafe { CreateDirect3D11DeviceFromDXGIDevice(&d3d.cast::<IDXGIDevice>()?)? }.cast()?;
+        let mut size = item.Size()?;
+        let pool = Direct3D11CaptureFramePool::CreateFreeThreaded(&device, FORMAT, 2, size)?;
+        let session = pool.CreateCaptureSession(&item)?;
+        // Sem a borda amarela, quando o Windows deixa (Windows 11)
+        let _ = session.SetIsBorderRequired(false);
+        // A janela fechou (ou a tela foi desconectada)
+        let closed = Arc::new(AtomicBool::new(false));
+        let closed2 = closed.clone();
+        item.Closed(&windows::Foundation::TypedEventHandler::new(move |_, _| {
+            closed2.store(true, Ordering::Relaxed);
+            Ok(())
+        }))?;
+        session.StartCapture()?;
+        if let Some(r) = ready.take() {
+            let _ = r.send(Ok(()));
+        }
+
+        let interval = Duration::from_secs(1) / FPS;
+        let mut staging: Option<(ID3D11Texture2D, u32, u32)> = None;
+        let result = loop {
+            if stop.load(Ordering::Relaxed) {
+                break Ok(());
             }
-            let _ = reply.send(Ok(()));
-            // Repassa quadros até mandarem parar (ou quem recebe sumir)
-            let mut dead = false;
-            loop {
-                match cmds.try_recv() {
-                    Ok(Cmd::Stop) | Err(mpsc::TryRecvError::Disconnected) => break,
-                    Ok(Cmd::Start { reply, .. }) => {
-                        let _ = reply.send(Err("já tem um compartilhamento em andamento".into()));
-                    }
-                    Err(mpsc::TryRecvError::Empty) => {}
+            if closed.load(Ordering::Relaxed) {
+                break Err(anyhow!(if matches!(source, Source::Window(_)) {
+                    "a janela foi fechada"
+                } else {
+                    "a tela foi desconectada"
+                }));
+            }
+            let t = Instant::now();
+            // Fica só com o quadro mais novo
+            let mut latest = None;
+            while let Ok(f) = pool.TryGetNextFrame() {
+                if let Some(old) = latest.replace(f) {
+                    let _ = old.Close();
                 }
-                match frames.recv_timeout(Duration::from_millis(100)) {
+            }
+            if let Some(frame) = latest {
+                let content = frame.ContentSize()?;
+                let copied = (|| -> Result<xcap::Frame> {
+                    let surface = frame.Surface()?;
+                    let tex: ID3D11Texture2D =
+                        unsafe { surface.cast::<IDirect3DDxgiInterfaceAccess>()?.GetInterface()? };
+                    let w = (content.Width.max(1) as u32).min(texture_size(&tex).0);
+                    let h = (content.Height.max(1) as u32).min(texture_size(&tex).1);
+                    to_frame(&d3d, &ctx, &tex, w, h, &mut staging)
+                })();
+                let _ = frame.Close();
+                // A janela mudou de tamanho: o "pool" acompanha
+                if content.Width != size.Width || content.Height != size.Height {
+                    size = content;
+                    if size.Width > 0 && size.Height > 0 {
+                        pool.Recreate(&device, FORMAT, 2, size)?;
+                    }
+                }
+                match copied {
                     Ok(f) => {
                         if matches!(out.try_send(f), Err(mpsc::TrySendError::Disconnected(_))) {
-                            break;
+                            break Ok(());
                         }
                     }
-                    Err(mpsc::RecvTimeoutError::Timeout) => {}
-                    Err(mpsc::RecvTimeoutError::Disconnected) => {
-                        dead = true;
-                        break;
-                    }
+                    Err(e) => crate::errlog::note(format!("quadro da captura perdido: {e:#}")),
                 }
             }
-            let _ = recorder.stop();
-            if dead {
-                recs.remove(&id); // a captura morreu: na próxima vez cria outra
+            std::thread::sleep(interval.saturating_sub(t.elapsed()));
+        };
+        let _ = session.Close();
+        let _ = pool.Close();
+        result
+    }
+
+    fn texture_size(tex: &ID3D11Texture2D) -> (u32, u32) {
+        let mut d = D3D11_TEXTURE2D_DESC::default();
+        unsafe { tex.GetDesc(&mut d) };
+        (d.Width, d.Height)
+    }
+
+    /// Copia o quadro da placa de vídeo para a memória (RGBA), reaproveitando a textura de cópia.
+    fn to_frame(
+        d3d: &ID3D11Device,
+        ctx: &ID3D11DeviceContext,
+        tex: &ID3D11Texture2D,
+        w: u32,
+        h: u32,
+        staging: &mut Option<(ID3D11Texture2D, u32, u32)>,
+    ) -> Result<xcap::Frame> {
+        unsafe {
+            if staging.as_ref().is_none_or(|(_, sw, sh)| (*sw, *sh) != (w, h)) {
+                let mut desc = D3D11_TEXTURE2D_DESC::default();
+                tex.GetDesc(&mut desc);
+                desc.Width = w;
+                desc.Height = h;
+                desc.MipLevels = 1;
+                desc.ArraySize = 1;
+                desc.BindFlags = 0;
+                desc.MiscFlags = 0;
+                desc.Usage = D3D11_USAGE_STAGING;
+                desc.CPUAccessFlags = D3D11_CPU_ACCESS_READ.0 as u32;
+                let mut t = None;
+                d3d.CreateTexture2D(&desc, None, Some(&mut t))?;
+                *staging = Some((t.ok_or_else(|| anyhow!("CreateTexture2D falhou"))?, w, h));
             }
+            let (st, _, _) = staging.as_ref().expect("acabei de criar");
+            let region = D3D11_BOX { left: 0, top: 0, right: w, bottom: h, front: 0, back: 1 };
+            let dst: ID3D11Resource = st.cast()?;
+            ctx.CopySubresourceRegion(&dst, 0, 0, 0, 0, &tex.cast::<ID3D11Resource>()?, 0, Some(&region));
+            let mut mapped = D3D11_MAPPED_SUBRESOURCE::default();
+            ctx.Map(&dst, 0, D3D11_MAP_READ, 0, Some(&mut mapped))?;
+            let mut rgba = vec![0u8; (w * h * 4) as usize];
+            let src = mapped.pData as *const u8;
+            for y in 0..h as usize {
+                let row = std::slice::from_raw_parts(src.add(y * mapped.RowPitch as usize), w as usize * 4);
+                let out = &mut rgba[y * w as usize * 4..(y + 1) * w as usize * 4];
+                for (o, i) in out.chunks_exact_mut(4).zip(row.chunks_exact(4)) {
+                    o.copy_from_slice(&[i[2], i[1], i[0], 255]);
+                }
+            }
+            ctx.Unmap(&dst, 0);
+            Ok(xcap::Frame::new(w, h, rgba))
         }
     }
 }

@@ -200,16 +200,29 @@ impl Hub {
                 return Some(err(ErrorCode::NotFound, "essa pessoa não está compartilhando a tela na sua call"));
             }
         }
-        let mut clients = self.clients.lock().await;
-        if let Some(c) = clients.get_mut(&conn_id) {
-            c.watching = target;
-            c.video.need_key.store(true, Ordering::Relaxed);
-        }
-        // Quem compartilha manda um quadro completo para o novo espectador começar
-        if let Some(t) = target {
-            for c in clients.values().filter(|c| c.user_id == t) {
-                let _ = c.tx.send(ServerMsg::KeyframeNeeded);
+        {
+            let mut clients = self.clients.lock().await;
+            if let Some(c) = clients.get_mut(&conn_id) {
+                c.watching = target;
+                c.video.need_key.store(true, Ordering::Relaxed);
             }
+            // Quem compartilha manda um quadro completo para o novo espectador começar
+            if let Some(t) = target {
+                for c in clients.values().filter(|c| c.user_id == t) {
+                    let _ = c.tx.send(ServerMsg::KeyframeNeeded);
+                }
+            }
+        }
+        // Todo mundo da call vê quem está assistindo cada tela
+        let changed = match self.voice.lock().await.get_mut(&user_id) {
+            Some(m) if m.watching != target => {
+                m.watching = target;
+                true
+            }
+            _ => false,
+        };
+        if changed {
+            self.broadcast_voice().await;
         }
         None
     }
@@ -734,7 +747,10 @@ async fn handle_command(
             let mut voice = hub.voice.lock().await;
             let (muted, deafened) = voice.get(&user_id).map(|m| (m.muted, m.deafened)).unwrap_or((false, false));
             // Trocar de canal para o compartilhamento de tela
-            voice.insert(user_id, VoiceMember { user_id, channel_id, muted, deafened, forced, sharing: false });
+            voice.insert(
+                user_id,
+                VoiceMember { user_id, channel_id, muted, deafened, forced, sharing: false, watching: None },
+            );
             drop(voice);
             hub.broadcast_voice().await;
         }

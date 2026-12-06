@@ -68,6 +68,7 @@ export global AppState {
     in-out property <int> editing-id: -1;            // mensagem sendo editada no campo de texto
     in-out property <int> pending-delete: -1;        // mensagem esperando confirmação para apagar
     in-out property <string> toast: "";
+    in-out property <string> error-toast: "";       // erro: aviso vermelho no alto (ver errlog.rs)
 
     // Voz
     in-out property <int> voice-server: -1;
@@ -85,6 +86,13 @@ export global AppState {
     in property <image> share-frame;
     in property <bool> share-has-frame: false;
     in property <string> share-info;                 // "1280×720"
+    in property <string> watching-viewers;           // quem mais assiste a tela que eu assisto
+    // A minha tela, enquanto compartilho: prévia pequena e quem está assistindo
+    in property <image> my-share-frame;
+    in property <bool> my-share-has-frame: false;
+    in property <string> my-share-source;            // "Tela inteira", nome da janela...
+    in property <string> my-share-viewers;           // "Ana, Lucas" ("" = ninguém ainda)
+    in-out property <bool> share-preview-collapsed: false;
     in-out property <bool> call-minimized: false;    // call aberta, mas só a janelinha no canto
     in property <bool> force-muted: false;           // um admin me mutou na call
 

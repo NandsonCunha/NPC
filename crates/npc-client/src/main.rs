@@ -89,7 +89,7 @@ impl Ctx {
         if let Some(u) = self.username()
             && let Err(e) = save_servers(&u, &self.data)
         {
-            eprintln!("Não consegui salvar a lista de servidores: {e:#}");
+            npc_client::errlog::report(format!("Não consegui salvar a lista de servidores: {e:#}"));
         }
     }
 
@@ -139,7 +139,7 @@ impl Ctx {
         if let Some(u) = self.username()
             && let Err(e) = self.voice_prefs.save(&u)
         {
-            eprintln!("Não consegui salvar os volumes: {e:#}");
+            npc_client::errlog::report(format!("Não consegui salvar os volumes: {e:#}"));
         }
     }
 
@@ -242,7 +242,7 @@ impl Ctx {
                 && !s.joining
                 && let Err(e) = s.save_cache(&user)
             {
-                eprintln!("Não consegui salvar o cache de {}: {e:#}", s.name);
+                npc_client::errlog::note(format!("Não consegui salvar o cache de {}: {e:#}", s.name));
             }
         }
     }
@@ -307,6 +307,30 @@ fn render_invite(app: &AppState, c: &mut Ctx) {
     app.set_invite_busy(false);
 }
 
+/// Mostra um erro (aviso vermelho) e anota em `npc-erros.log`.
+pub(crate) fn show_error(app: &AppState, msg: impl Into<String>) {
+    npc_client::errlog::report(msg);
+    pump_errors(app);
+}
+
+thread_local! {
+    /// Erros esperando a vez de aparecer (um por vez).
+    static ERRORS: RefCell<std::collections::VecDeque<String>> = const { RefCell::new(std::collections::VecDeque::new()) };
+}
+
+/// Pega os erros novos (de qualquer thread) e mostra o próximo, se a tela estiver livre.
+fn pump_errors(app: &AppState) {
+    ERRORS.with(|q| {
+        let mut q = q.borrow_mut();
+        q.extend(npc_client::errlog::take());
+        if app.get_error_toast().is_empty()
+            && let Some(m) = q.pop_front()
+        {
+            app.set_error_toast(m.into());
+        }
+    });
+}
+
 /// Mudo, ensurdecido e filtro de ruído salvos desta conta.
 fn apply_my_voice(app: &AppState, prefs: &VoicePrefs) {
     app.set_muted(prefs.self_muted || prefs.self_deafened);
@@ -341,6 +365,15 @@ fn refresh_voice(ui: &AppWindow, ctx: &Ctx) {
         }
     }
     app.set_force_muted(parts.iter().any(|p| p.me && p.forced));
+    if let Some(me) = s.me.as_ref() {
+        app.set_my_share_viewers(ui_models::share_viewers(s, vc as i64, me.id).into());
+    }
+    let watching = app.get_watching();
+    app.set_watching_viewers(if watching >= 0 {
+        ui_models::share_viewers(s, vc as i64, watching as i64).into()
+    } else {
+        SharedString::new()
+    });
 
     // Mesmas pessoas na mesma ordem: atualiza só as linhas que mudaram (assim o menu ⋮
     // aberto não fecha a cada atualização de "quem está falando")
@@ -398,7 +431,7 @@ fn main() -> Result<(), slint::PlatformError> {
         match Net::new() {
             Ok(n) => Some(n),
             Err(e) => {
-                eprintln!("Não consegui iniciar a rede: {e}");
+                npc_client::errlog::report(format!("Não consegui iniciar a rede: {e}"));
                 None
             }
         }
@@ -457,8 +490,7 @@ fn main() -> Result<(), slint::PlatformError> {
             let warning = c.connect_saved().into_iter().next();
             apply_my_voice(&app, &c.voice_prefs);
             if let Some(w) = warning {
-                eprintln!("{w}");
-                app.set_toast(w.into());
+                show_error(&app, w);
             }
         }
         redraw(&ui, &c);
@@ -477,8 +509,26 @@ fn main() -> Result<(), slint::PlatformError> {
                 let Some(idx) = c.data.index_of(id) else { continue };
                 let was_joining = c.data.servers[idx].joining;
                 if let NetEvent::Msg(ServerMsg::Error { message, .. }) = &ev {
-                    app.set_toast(message.as_str().into());
+                    show_error(&app, format!("{}: {message}", c.data.servers[idx].name));
                     app.set_invite_busy(false);
+                }
+                // Conexão: avisa quando cai, quando não consegue conectar e quando desiste
+                // (as novas tentativas com o mesmo erro não repetem o aviso)
+                match &ev {
+                    NetEvent::Disconnected(why) | NetEvent::Fatal(why)
+                        if !c.data.servers[idx].joining
+                            && !settings::is_paused(&c, &c.data.servers[idx])
+                            && c.data.servers[idx].status != ConnStatus::Offline(why.clone()) =>
+                    {
+                        let s = &c.data.servers[idx];
+                        let text = if s.status == ConnStatus::Online {
+                            format!("Caiu a conexão com {}: {why}", s.name)
+                        } else {
+                            format!("{}: {why}", s.name)
+                        };
+                        show_error(&app, text);
+                    }
+                    _ => {}
                 }
                 if let NetEvent::Msg(ServerMsg::InviteCreated { code }) = &ev {
                     if app.get_dialog() == "invite" && app.get_current_server() == idx as i32 {
@@ -1036,6 +1086,8 @@ fn main() -> Result<(), slint::PlatformError> {
                     muted: app.get_muted(),
                     me: true,
                     sharing: false,
+                    viewers: SharedString::new(),
+                    viewer_count: 0,
                 }];
                 // Demonstração: todo mundo na call, com um exemplo de cada situação
                 for m in s.members.iter().filter(|m| Some(m.id) != my_id).take(8) {
@@ -1053,6 +1105,8 @@ fn main() -> Result<(), slint::PlatformError> {
                         muted: n == "Rafa",
                         me: false,
                         sharing: n == "Lucas",
+                        viewers: if n == "Lucas" { "Bia, Rafa".into() } else { SharedString::new() },
+                        viewer_count: if n == "Lucas" { 2 } else { 0 },
                     });
                 }
                 app.set_voice_channel_name(label.into());
@@ -1105,7 +1159,7 @@ fn main() -> Result<(), slint::PlatformError> {
                         c.voice = Some(engine);
                     }
                     Err(e) => {
-                        app.set_toast(format!("Não deu para entrar na call: {e:#}").into());
+                        show_error(&app, format!("Não deu para entrar na call: {e:#}"));
                         return;
                     }
                 }
@@ -1425,7 +1479,10 @@ fn main() -> Result<(), slint::PlatformError> {
             let warnings = c.connect_saved();
             apply_my_voice(&app, &c.voice_prefs);
             app.set_logged_in(true);
-            app.set_toast(warnings.into_iter().next().unwrap_or_else(|| format!("Bem-vindo, @{user}!")).into());
+            app.set_toast(format!("Bem-vindo, @{user}!").into());
+            for w in warnings {
+                show_error(&app, w);
+            }
             redraw(&ui, &c);
         }
     });
@@ -1486,8 +1543,40 @@ fn main() -> Result<(), slint::PlatformError> {
                         app.set_share_frame(slint::Image::from_rgba8(buf));
                         app.set_share_has_frame(true);
                         app.set_share_info("1280×720".into());
+                        app.set_watching_viewers("você, Bia, Rafa".into());
                     }
                 }
+                "sharing" => {
+                    // Eu compartilhando um jogo, com duas pessoas assistindo
+                    let (w, h) = (616u32, 346u32);
+                    let mut buf = slint::SharedPixelBuffer::<slint::Rgba8Pixel>::new(w, h);
+                    for (i, px) in buf.make_mut_slice().iter_mut().enumerate() {
+                        let (x, y) = (i as u32 % w, i as u32 / w);
+                        let sky = y < h * 3 / 5;
+                        *px = if sky {
+                            slint::Rgba8Pixel { r: 40, g: 70 + (y / 4) as u8, b: 150, a: 255 }
+                        } else {
+                            slint::Rgba8Pixel { r: 50, g: 120 + ((x / 20) % 2 * 20) as u8, b: 60, a: 255 }
+                        };
+                    }
+                    app.set_sharing(true);
+                    app.set_my_share_frame(slint::Image::from_rgba8(buf));
+                    app.set_my_share_has_frame(true);
+                    app.set_my_share_source("Partida ranqueada · jogo".into());
+                    app.set_my_share_viewers("Bia, Lucas".into());
+                    let parts = app.get_participants();
+                    if let Some(mut me) = parts.row_data(0) {
+                        me.sharing = true;
+                        me.viewers = "Bia, Lucas".into();
+                        me.viewer_count = 2;
+                        parts.set_row_data(0, me);
+                    }
+                }
+                "error" => show_error(
+                    &app,
+                    "Os Brabos: O host (203.0.113.7:7777) não respondeu. Ele está ligado? A porta está liberada? \
+                     Pela internet, o roteador do host precisa abrir a porta (UPnP) ou vocês usam o Tailscale.",
+                ),
                 "muted" => app.invoke_toggle_mute(),
                 "chat" => app.invoke_open_channel(app.get_current_channel()),
                 "share" => app.invoke_toggle_share(),
@@ -1541,6 +1630,17 @@ fn main() -> Result<(), slint::PlatformError> {
     cache_timer.start(TimerMode::Repeated, std::time::Duration::from_secs(30), {
         let ctx = ctx.clone();
         move || ctx.borrow_mut().save_caches(true)
+    });
+
+    // Erros de outras threads (microfone, captura...) e a fila de avisos
+    let error_timer = Timer::default();
+    error_timer.start(TimerMode::Repeated, std::time::Duration::from_millis(500), {
+        let ui = ui.as_weak();
+        move || {
+            if let Some(ui) = ui.upgrade() {
+                pump_errors(&ui.global::<AppState>());
+            }
+        }
     });
 
     ui.run()?;

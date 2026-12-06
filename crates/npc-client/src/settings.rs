@@ -179,7 +179,7 @@ pub fn install(ui: &AppWindow, ctx: &Rc<RefCell<Ctx>>) {
                 let Some(ui) = ui.upgrade() else { return };
                 match icon_png(&bytes) {
                     Ok(png) => send(ClientMsg::SetServerIcon { png: Some(png) }),
-                    Err(e) => ui.global::<AppState>().set_toast(format!("Não consegui abrir a imagem: {e}").into()),
+                    Err(e) => crate::show_error(&ui.global::<AppState>(), format!("Não consegui abrir a imagem: {e}")),
                 }
             });
         }
@@ -376,7 +376,7 @@ pub fn install(ui: &AppWindow, ctx: &Rc<RefCell<Ctx>>) {
                         }
                         c.connect(idx, false);
                     }
-                    Err(e) => app.set_toast(format!("Não consegui ligar o servidor: {e:#}").into()),
+                    Err(e) => crate::show_error(&app, format!("Não consegui ligar o servidor: {e:#}")),
                 }
             }
             let s = &c.data.servers[idx];
@@ -402,7 +402,7 @@ pub fn install(ui: &AppWindow, ctx: &Rc<RefCell<Ctx>>) {
                 match net.block_on(npc_host::backup::export(&running.hub.db, &dir)) {
                     Ok(b) => (b, name),
                     Err(e) => {
-                        app.set_toast(format!("Não consegui gerar o backup: {e:#}").into());
+                        crate::show_error(&app, format!("Não consegui gerar o backup: {e:#}"));
                         return;
                     }
                 }

@@ -16,7 +16,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::identity::PublicKey;
 
-pub const PROTOCOL_VERSION: u16 = 4;
+pub const PROTOCOL_VERSION: u16 = 5;
 pub const ALPN: &[u8] = b"npc/1";
 
 /// Porta padrão do host.
@@ -197,6 +197,8 @@ pub struct VoiceMember {
     pub forced: bool,
     /// Compartilhando a tela.
     pub sharing: bool,
+    /// De quem está assistindo a tela (para mostrar quem assiste cada compartilhamento).
+    pub watching: Option<i64>,
 }
 
 /// Quadros de vídeo da tela compartilhada: cada quadro H.264 vai numa stream QUIC

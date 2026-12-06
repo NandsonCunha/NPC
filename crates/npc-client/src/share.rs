@@ -1,15 +1,18 @@
 //! Compartilhar a tela e assistir a dos outros (só dentro de uma call).
 
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::rc::Rc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use npc_client::screen::{self, ShareState, Sharer, Source, Viewer};
 use npc_common::protocol::ClientMsg;
 use slint::{ComponentHandle, SharedString, Timer, TimerMode};
 
 use crate::ui_models::model;
-use crate::{AppState, AppWindow, Ctx, ShareSource};
+use crate::{AppState, AppWindow, Ctx, ShareSource, show_error};
+
+/// Assistindo e nenhuma imagem chegou depois disto: avisa (com o que pode ser).
+const NO_PICTURE_WARNING: Duration = Duration::from_secs(8);
 
 /// Para de compartilhar (e avisa o host, se já tinha avisado).
 pub fn stop_share(c: &mut Ctx, app: &AppState) {
@@ -21,6 +24,8 @@ pub fn stop_share(c: &mut Ctx, app: &AppState) {
     }
     c.share_announced = false;
     app.set_sharing(false);
+    app.set_my_share_has_frame(false);
+    app.set_my_share_source(SharedString::new());
 }
 
 /// Para de assistir.
@@ -92,7 +97,7 @@ fn show_sources(ui: &AppWindow, list: Vec<screen::SourceInfo>) {
             }
         })
         .collect();
-    SOURCES.with(|v| *v.borrow_mut() = list.iter().map(|s| s.source).collect());
+    SOURCES.with(|v| *v.borrow_mut() = list.iter().map(|s| (s.source, s.name.clone())).collect());
     app.set_share_sources(model(items));
     app.set_share_sources_loading(false);
 }
@@ -131,20 +136,26 @@ fn demo_sources() -> Vec<screen::SourceInfo> {
 
 thread_local! {
     /// Fontes mostradas na janela de escolha (mesma ordem da lista da interface).
-    static SOURCES: RefCell<Vec<Source>> = const { RefCell::new(Vec::new()) };
+    static SOURCES: RefCell<Vec<(Source, String)>> = const { RefCell::new(Vec::new()) };
 }
 
 /// Começa a compartilhar. O host só fica sabendo quando a imagem começar a sair.
-fn begin(ui: &AppWindow, ctx: &Rc<RefCell<Ctx>>, timer: &Rc<Timer>, source: Option<Source>) {
+fn begin(ui: &AppWindow, ctx: &Rc<RefCell<Ctx>>, timer: &Rc<Timer>, source: Option<(Source, String)>) {
     let app = ui.global::<AppState>();
     let mut c = ctx.borrow_mut();
     let Some(link) = c.voice_server_index(&app).and_then(|i| c.data.servers[i].voice_link.clone()) else {
         app.set_toast("Entre numa call para compartilhar a tela".into());
         return;
     };
+    let (source, name) = match source {
+        Some((s, n)) => (Some(s), n),
+        None => (None, String::new()), // Wayland: quem escolhe é a janela do sistema
+    };
     c.sharer = Some(Sharer::start(link.video_out.clone(), link.need_key.clone(), source));
     c.share_announced = false;
     app.set_sharing(true);
+    app.set_my_share_has_frame(false);
+    app.set_my_share_source(name.into());
     drop(c);
 
     let (ui, ctx) = (ui.as_weak(), ctx.clone());
@@ -153,6 +164,20 @@ fn begin(ui: &AppWindow, ctx: &Rc<RefCell<Ctx>>, timer: &Rc<Timer>, source: Opti
         let app = ui.global::<AppState>();
         let Ok(mut c) = ctx.try_borrow_mut() else { return };
         let Some(state) = c.sharer.as_ref().map(|s| s.state()) else { return };
+        // A prévia da minha tela e avisos da captura
+        if let Some(sh) = &c.sharer {
+            let mut p = sh.preview.lock().unwrap();
+            if p.fresh && p.rgba.len() >= (p.w * p.h * 4) as usize {
+                p.fresh = false;
+                let buf = slint::SharedPixelBuffer::<slint::Rgba8Pixel>::clone_from_slice(&p.rgba, p.w, p.h);
+                app.set_my_share_frame(slint::Image::from_rgba8(buf));
+                app.set_my_share_has_frame(true);
+            }
+            drop(p);
+            if let Some(w) = sh.take_warning() {
+                show_error(&app, format!("Compartilhamento de tela: {w}"));
+            }
+        }
         match state {
             ShareState::Choosing => {}
             ShareState::Live if !c.share_announced => {
@@ -166,7 +191,7 @@ fn begin(ui: &AppWindow, ctx: &Rc<RefCell<Ctx>>, timer: &Rc<Timer>, source: Opti
             ShareState::Ended(why) => {
                 stop_share(&mut c, &app);
                 if let Some(why) = why {
-                    app.set_toast(format!("Compartilhamento de tela: {why}").into());
+                    show_error(&app, format!("O compartilhamento de tela parou: {why}"));
                 }
             }
         }
@@ -210,9 +235,10 @@ pub fn install(ui: &AppWindow, ctx: &Rc<RefCell<Ctx>>) {
             let ui = ui.unwrap();
             let app = ui.global::<AppState>();
             app.set_dialog(SharedString::new());
-            let source = SOURCES.with(|v| v.borrow().get(i as usize).copied());
+            let source = SOURCES.with(|v| v.borrow().get(i as usize).cloned());
             if ctx.borrow().demo {
                 app.set_sharing(true);
+                app.set_my_share_source(source.map(|s| s.1).unwrap_or_default().into());
                 return;
             }
             if let Some(src) = source {
@@ -241,7 +267,7 @@ pub fn install(ui: &AppWindow, ctx: &Rc<RefCell<Ctx>>) {
             let viewer = match Viewer::new(id as i64) {
                 Ok(v) => v,
                 Err(e) => {
-                    app.set_toast(format!("Não consegui abrir o vídeo: {e:#}").into());
+                    show_error(&app, format!("Não consegui abrir o vídeo: {e:#}"));
                     app.set_watching(-1);
                     return;
                 }
@@ -256,14 +282,29 @@ pub fn install(ui: &AppWindow, ctx: &Rc<RefCell<Ctx>>) {
 
             // Mostra o quadro mais novo (até ~30 por segundo)
             let (ui, ctx) = (ui.as_weak(), ctx.clone());
+            let (since, got_one, warned) = (Instant::now(), Cell::new(false), Cell::new(false));
             timer.start(TimerMode::Repeated, Duration::from_millis(33), move || {
                 let Some(ui) = ui.upgrade() else { return };
                 let Ok(c) = ctx.try_borrow() else { return };
                 let Some(v) = &c.viewer else { return };
                 let mut p = v.picture.lock().unwrap();
                 if !p.fresh || p.rgba.len() < (p.w * p.h * 4) as usize {
+                    if !got_one.get() && !warned.get() && since.elapsed() > NO_PICTURE_WARNING {
+                        warned.set(true);
+                        let app = ui.global::<AppState>();
+                        show_error(
+                            &app,
+                            format!(
+                                "Nenhuma imagem chegou da tela de {} em {} s. A captura do outro lado pode \
+                                 ter falhado (jogo em tela cheia?) ou a conexão está lenta.",
+                                app.get_watching_name(),
+                                NO_PICTURE_WARNING.as_secs()
+                            ),
+                        );
+                    }
                     return;
                 }
+                got_one.set(true);
                 p.fresh = false;
                 let buf = slint::SharedPixelBuffer::<slint::Rgba8Pixel>::clone_from_slice(&p.rgba, p.w, p.h);
                 let app = ui.global::<AppState>();

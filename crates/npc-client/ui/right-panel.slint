@@ -67,15 +67,43 @@ component Tile inherits Rectangle {
 
     hover := TouchArea { }
 
+    // A minha tela, enquanto compartilho: aparece no meu quadrado (para eu saber o que está indo)
+    property <bool> my-preview: p.me && p.sharing && AppState.my-share-has-frame;
+    clip: my-preview;
+    if my-preview: Image {
+        width: parent.width;
+        height: parent.height - 34px;
+        y: 0px;
+        source: AppState.my-share-frame;
+        image-fit: contain;
+    }
     Avatar {
+        visible: !my-preview;
         initials: p.initials;
         tint: p.color;
         size: min(parent.width, parent.height) * 0.42;
         y: (parent.height - self.height) / 2 - 10px;
         opacity: p.local-muted ? 0.45 : 1;
     }
+    // Quantas pessoas estão assistindo esta tela (os nomes aparecem na tela e na prévia)
+    if p.sharing && p.viewer-count > 0: Rectangle {
+        x: 8px + live-badge.width + 4px;
+        y: 8px;
+        width: viewers-row.preferred-width;
+        height: 20px;
+        border-radius: 4px;
+        background: #000000a0;
+        viewers-row := HorizontalLayout {
+            padding-left: 6px;
+            padding-right: 6px;
+            spacing: 3px;
+            Icon { y: (parent.height - self.height) / 2; source: @image-url("icons/eye.svg"); width: 12px; height: 12px; tint: #ffffff; }
+            Text { text: p.viewer-count; color: #ffffff; font-size: 10px; font-weight: 700; vertical-alignment: center; }
+        }
+    }
     // Compartilhando a tela: selo "AO VIVO" e, para os outros, o botão de assistir
-    if p.sharing: Rectangle {
+    live-badge := Rectangle {
+        visible: p.sharing;
         x: 8px;
         y: 8px;
         width: live.preferred-width + 12px;
@@ -518,7 +546,10 @@ component MembersPanel inherits VerticalLayout {
         }
     }
     // Espaço para a janelinha da call minimizada não cobrir as opções
-    if AppState.voice-channel >= 0: Rectangle { height: 162px + (AppState.watching >= 0 && AppState.screen-minimized ? 223px : 0px); }
+    if AppState.voice-channel >= 0: Rectangle {
+        height: 162px + (AppState.watching >= 0 && AppState.screen-minimized ? 223px : 0px)
+            + (AppState.sharing ? (AppState.share-preview-collapsed ? 78px : 251px) : 0px);
+    }
 }
 
 export component RightPanel inherits Rectangle {

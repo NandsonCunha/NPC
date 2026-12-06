@@ -206,11 +206,36 @@ pub fn voice_participants(
                 muted: v.muted,
                 me: mine,
                 sharing: v.sharing,
+                viewer_count: if v.sharing { viewer_ids(s, channel, v.user_id).count() as i32 } else { 0 },
+                viewers: if v.sharing { share_viewers(s, channel, v.user_id).into() } else { SharedString::new() },
             }
         })
         .collect();
     out.sort_by_key(|p| (!p.me, p.name.to_lowercase()));
     out
+}
+
+fn viewer_ids(s: &ServerConn, channel: i64, author: i64) -> impl Iterator<Item = i64> + '_ {
+    s.voice
+        .iter()
+        .filter(move |v| v.channel_id == channel && v.watching == Some(author) && v.user_id != author)
+        .map(|v| v.user_id)
+}
+
+/// Quem da call está assistindo a tela de `author`: "Ana, Lucas" ("" = ninguém).
+pub fn share_viewers(s: &ServerConn, channel: i64, author: i64) -> String {
+    let my_id = s.me.as_ref().map(|u| u.id);
+    let mut names: Vec<String> = viewer_ids(s, channel, author)
+        .map(|id| {
+            if Some(id) == my_id {
+                "você".to_string()
+            } else {
+                s.member(id).map(|u| u.display_name.clone()).unwrap_or_else(|| "Alguém".into())
+            }
+        })
+        .collect();
+    names.sort_by_key(|n| (n != "você", n.to_lowercase()));
+    names.join(", ")
 }
 
 /// Redesenha tudo o que depende do estado.

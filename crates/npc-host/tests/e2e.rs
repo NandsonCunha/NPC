@@ -543,6 +543,12 @@ async fn tela_compartilhada_so_para_quem_assiste() {
     // Lucas assiste: o dono recebe o pedido de quadro completo
     l.send(&ClientMsg::WatchShare { user_id: Some(owner_id) }).await.unwrap();
     expect(&mut owner, |m| matches!(m, ServerMsg::KeyframeNeeded)).await;
+    // ...e todo mundo vê que o Lucas está assistindo
+    let lucas = l.welcome.me.id;
+    expect(&mut owner, |m| {
+        matches!(m, ServerMsg::VoiceStates(v) if v.iter().any(|x| x.user_id == lucas && x.watching == Some(owner_id)))
+    })
+    .await;
 
     // Quadro parcial antes do completo não chega (não daria para decodificar)
     owner.send_video(&video_packet::client(false, b"parcial")).await.unwrap();
@@ -565,4 +571,26 @@ async fn tela_compartilhada_so_para_quem_assiste() {
     expect(&mut b, |m| matches!(m, ServerMsg::Error { code: ErrorCode::NotFound, .. })).await;
 
     t.running.shutdown().await;
+}
+
+/// Dois servidores no mesmo PC: cada um na sua porta, e cada convite chega no servidor certo.
+#[tokio::test]
+async fn dois_servidores_no_mesmo_pc() {
+    let owner = Identity::generate();
+    let (d1, d2) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+    npc_host::init(d1.path(), "Primeiro", "", &owner.public_key()).await.unwrap();
+    npc_host::init(d2.path(), "Segundo", "", &owner.public_key()).await.unwrap();
+    let r1 = npc_host::start_on_free_port(d1.path(), 0).await.unwrap();
+    let r2 = npc_host::start_on_free_port(d2.path(), 0).await.unwrap();
+    assert_ne!(r1.local_addr.port(), r2.local_addr.port());
+    for (r, name) in [(&r1, "Primeiro"), (&r2, "Segundo")] {
+        let inv = npc_host::invite("127.0.0.1", r.local_addr.port(), "", r.fingerprint);
+        let s = Session::connect(&inv, &owner, "Dono").await.unwrap();
+        assert_eq!(s.welcome.server.name, name);
+    }
+    r2.shutdown().await;
+    // O primeiro continua de pé depois que o segundo desliga
+    let inv = npc_host::invite("127.0.0.1", r1.local_addr.port(), "", r1.fingerprint);
+    Session::connect(&inv, &owner, "Dono").await.unwrap();
+    r1.shutdown().await;
 }

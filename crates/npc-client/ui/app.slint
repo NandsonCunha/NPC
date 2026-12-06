@@ -6,7 +6,7 @@ import { ChatView, HomeView } from "chat.slint";
 import { RightPanel, MiniCall } from "right-panel.slint";
 import { ProfilePage } from "profile.slint";
 import { SettingsPage } from "settings.slint";
-import { ScreenView, MiniScreen } from "screen.slint";
+import { ScreenView, MiniScreen, MySharePreview } from "screen.slint";
 import { LoginPage } from "login.slint";
 
 export { AppState, Theme }
@@ -266,8 +266,8 @@ component Dialog inherits Rectangle {
                     color: Theme.text-muted;
                 }
                 Flickable {
-                    height: min(self.viewport-height, 420px);
-                    viewport-height: picks.preferred-height;
+                    height: min(self.content-height, 420px);
+                    content-height: picks.preferred-height;
                     picks := VerticalLayout {
                         spacing: 6px;
                         for s[i] in AppState.share-sources: Rectangle {
@@ -507,11 +507,22 @@ export component AppWindow inherits Window {
     // Tela que estou assistindo, em janelinha (em cima da call minimizada)
     property <bool> mini-call-shown: AppState.logged-in && AppState.voice-channel >= 0
         && !(AppState.page == "server" && AppState.current-server == AppState.voice-server && !AppState.call-minimized);
-    if AppState.logged-in && AppState.watching >= 0
-        && (AppState.screen-minimized || AppState.page != "server" || AppState.current-server != AppState.voice-server): MiniScreen {
+    property <bool> mini-screen-shown: AppState.logged-in && AppState.watching >= 0
+        && (AppState.screen-minimized || AppState.page != "server" || AppState.current-server != AppState.voice-server);
+    if mini-screen-shown: MiniScreen {
         width: 308px;
         x: root.width - self.width - 16px;
         y: root.height - self.height - 16px - (mini-call-shown ? 150px + 10px : 0px);
+    }
+    // Duas janelinhas abertas: a minha prévia encolhe sozinha (dá para abrir de novo)
+    changed mini-screen-shown => {
+        if mini-screen-shown && AppState.sharing { AppState.share-preview-collapsed = true; }
+    }
+    // A minha tela (com a call aberta, ela aparece no meu quadrado da call)
+    if AppState.logged-in && AppState.sharing && mini-call-shown: MySharePreview {
+        width: 308px;
+        x: root.width - self.width - 16px;
+        y: root.height - self.height - 16px - 160px - (mini-screen-shown ? 308px * 9 / 16 + 40px + 10px : 0px);
     }
 
         if AppState.toast != "": Rectangle {
@@ -529,5 +540,47 @@ export component AppWindow inherits Window {
         interval: AppState.toast.character-count > 60 ? 7000ms : 2500ms;   // aviso longo fica mais tempo
         running: AppState.toast != "";
         triggered => { AppState.toast = ""; }
+    }
+
+    // Erro (vermelho, no alto): fica mais tempo e some com um clique
+    if AppState.error-toast != "": Rectangle {
+        y: 16px;
+        x: (root.width - self.width) / 2;
+        width: min(root.width - 48px, 620px);
+        height: err-row.preferred-height;
+        border-radius: 12px;
+        background: Theme.topbar;
+        border-width: 1px;
+        border-color: Theme.danger;
+        drop-shadow-blur: 18px;
+        drop-shadow-color: #00000060;
+        TouchArea { mouse-cursor: pointer; clicked => { AppState.error-toast = ""; } }
+        err-row := HorizontalLayout {
+            padding: 12px;
+            spacing: 10px;
+            Rectangle {
+                width: 22px;
+                height: 22px;
+                y: 0px;
+                border-radius: 11px;
+                background: Theme.danger;
+                Text { text: "!"; color: #ffffff; font-weight: 800; font-size: 13px; }
+            }
+            VerticalLayout {
+                spacing: 2px;
+                horizontal-stretch: 1;
+                Text { text: AppState.error-toast; color: Theme.text; wrap: word-wrap; }
+                Text {
+                    text: "Clique para fechar · fica anotado em npc-erros.log";
+                    color: Theme.text-faint;
+                    font-size: Theme.font-small;
+                }
+            }
+        }
+    }
+    Timer {
+        interval: 9000ms;
+        running: AppState.error-toast != "";
+        triggered => { AppState.error-toast = ""; }
     }
 }

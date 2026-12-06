@@ -74,6 +74,98 @@ export component MiniScreen inherits Rectangle {
     }
 }
 
+// A minha tela enquanto compartilho, em janelinha: o que está indo e quem está assistindo
+export component MySharePreview inherits Rectangle {
+    height: (AppState.share-preview-collapsed ? 0px : self.width * 9 / 16) + 40px + 28px;
+    border-radius: 14px;
+    background: #000000;
+    border-width: 1px;
+    border-color: Theme.border;
+    drop-shadow-blur: 20px;
+    drop-shadow-color: #00000070;
+    clip: true;
+    VerticalLayout {
+        Rectangle {
+            height: 40px;
+            background: Theme.panel;
+            HorizontalLayout {
+                padding-left: 10px;
+                padding-right: 6px;
+                spacing: 6px;
+                Rectangle {
+                    y: (parent.height - self.height) / 2;
+                    width: live.preferred-width + 10px;
+                    height: 18px;
+                    border-radius: 4px;
+                    background: Theme.danger;
+                    live := Text { text: "AO VIVO"; color: #ffffff; font-size: 9px; font-weight: 800; }
+                }
+                Text {
+                    text: AppState.my-share-source == "" ? "Sua tela" : "Sua tela · " + AppState.my-share-source;
+                    color: Theme.text;
+                    font-weight: 700;
+                    font-size: 13px;
+                    overflow: elide;
+                    vertical-alignment: center;
+                    horizontal-stretch: 1;
+                }
+                IconButton {
+                    y: (parent.height - self.height) / 2;
+                    size: 28px;
+                    icon: AppState.share-preview-collapsed ? @image-url("icons/maximize.svg") : @image-url("icons/minimize.svg");
+                    tooltip: AppState.share-preview-collapsed ? "Mostrar a prévia" : "Esconder a prévia";
+                    clicked => { AppState.share-preview-collapsed = !AppState.share-preview-collapsed; }
+                }
+                IconButton {
+                    y: (parent.height - self.height) / 2;
+                    size: 28px;
+                    icon: @image-url("icons/x.svg");
+                    tooltip: "Parar de compartilhar";
+                    clicked => { AppState.toggle-share(); }
+                }
+            }
+        }
+        if !AppState.share-preview-collapsed: Rectangle {
+            vertical-stretch: 1;
+            if AppState.my-share-has-frame: Image {
+                width: parent.width;
+                height: parent.height;
+                source: AppState.my-share-frame;
+                image-fit: contain;
+            }
+            if !AppState.my-share-has-frame: Text {
+                text: "Esperando a imagem...";
+                color: Theme.text-faint;
+                font-size: Theme.font-small;
+            }
+        }
+        Rectangle {
+            height: 28px;
+            background: Theme.panel;
+            HorizontalLayout {
+                padding-left: 10px;
+                padding-right: 10px;
+                spacing: 6px;
+                Icon {
+                    y: (parent.height - self.height) / 2;
+                    source: @image-url("icons/eye.svg");
+                    width: 13px;
+                    height: 13px;
+                    tint: Theme.text-faint;
+                }
+                Text {
+                    text: AppState.my-share-viewers == "" ? "Ninguém assistindo ainda" : "Assistindo: " + AppState.my-share-viewers;
+                    color: Theme.text-muted;
+                    font-size: Theme.font-small;
+                    vertical-alignment: center;
+                    overflow: elide;
+                    horizontal-stretch: 1;
+                }
+            }
+        }
+    }
+}
+
 // Tela de alguém da call, no lugar do chat
 export component ScreenView inherits Rectangle {
     background: #000000;
@@ -101,6 +193,24 @@ export component ScreenView inherits Rectangle {
                     vertical-alignment: center;
                     overflow: elide;
                     horizontal-stretch: 1;
+                }
+                if AppState.watching-viewers != "": HorizontalLayout {
+                    spacing: 5px;
+                    Icon {
+                        y: (parent.height - self.height) / 2;
+                        source: @image-url("icons/eye.svg");
+                        width: 14px;
+                        height: 14px;
+                        tint: Theme.text-faint;
+                    }
+                    Text {
+                        text: AppState.watching-viewers;
+                        color: Theme.text-muted;
+                        font-size: Theme.font-small;
+                        vertical-alignment: center;
+                        overflow: elide;
+                        max-width: 260px;
+                    }
                 }
                 Text {
                     text: AppState.share-info;

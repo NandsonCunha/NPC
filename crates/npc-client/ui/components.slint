@@ -97,6 +97,8 @@ export struct VoiceParticipant {
     local-muted: bool,   // silenciado só para mim
     can-moderate: bool,  // sou o dono e não é eu: posso mutar/desconectar
     sharing: bool,       // compartilhando a tela
+    viewers: string,     // quem está assistindo a tela dele ("Ana, Lucas")
+    viewer-count: int,
 }
 
 // Controle deslizante de volume (0 a 2 = 0% a 200%)

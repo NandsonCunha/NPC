@@ -258,7 +258,7 @@ fn build_input(host: &cpal::Host, shared: Arc<Shared>, send: UnboundedSender<Vec
         }
     };
 
-    let err = |e| eprintln!("Erro no microfone: {e}");
+    let err = |e| crate::errlog::report(format!("Erro no microfone: {e}"));
     let stream = match format {
         SampleFormat::F32 => device.build_input_stream::<f32, _, _>(
             config,
@@ -317,7 +317,7 @@ fn build_output(host: &cpal::Host, shared: Arc<Shared>) -> Result<Stream> {
         queue.pop_front().unwrap_or(0.0)
     };
 
-    let err = |e| eprintln!("Erro no alto-falante: {e}");
+    let err = |e| crate::errlog::report(format!("Erro no alto-falante: {e}"));
     macro_rules! out_stream {
         ($t:ty) => {
             device.build_output_stream::<$t, _, _>(
