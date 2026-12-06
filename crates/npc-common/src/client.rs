@@ -86,7 +86,31 @@ impl Session {
         Ok(self.connection.read_datagram().await?.to_vec())
     }
 
+    /// Envia um quadro de vídeo (uma stream própria).
+    pub async fn send_video(&self, data: &[u8]) -> Result<()> {
+        send_video(&self.connection, data).await
+    }
+
+    /// Próximo quadro de vídeo que o host repassou.
+    pub async fn read_video(&self) -> Result<Vec<u8>> {
+        read_video(&self.connection).await
+    }
+
     pub fn close(&self) {
         self.connection.close(0u32.into(), b"tchau");
     }
+}
+
+/// Envia um quadro de vídeo numa stream unidirecional nova.
+pub async fn send_video(conn: &quinn::Connection, data: &[u8]) -> Result<()> {
+    let mut s = conn.open_uni().await?;
+    s.write_all(data).await?;
+    s.finish()?;
+    Ok(())
+}
+
+/// Espera o próximo quadro de vídeo (uma stream unidirecional inteira).
+pub async fn read_video(conn: &quinn::Connection) -> Result<Vec<u8>> {
+    let mut s = conn.accept_uni().await?;
+    Ok(s.read_to_end(crate::protocol::video_packet::MAX_FRAME + 16).await?)
 }

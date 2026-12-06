@@ -23,6 +23,9 @@ hex = { workspace = true }
 getrandom = { workspace = true }
 cpal = { workspace = true }
 rfd = { workspace = true }
+nnnoiseless = { workspace = true }
+xcap = { workspace = true }
+openh264 = { workspace = true }
 image = { workspace = true }
 opus = { workspace = true }
 bytes = { workspace = true }

@@ -2,7 +2,7 @@
 
 use std::collections::HashMap;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 
 use anyhow::Result;
@@ -23,7 +23,21 @@ struct Client {
     is_admin: bool,
     tx: mpsc::UnboundedSender<ServerMsg>,
     conn: quinn::Connection,
+    /// Tela que esta conexão está assistindo.
+    watching: Option<i64>,
+    video: Arc<VideoOut>,
 }
+
+/// Fila de vídeo de um espectador: se ele estiver lento, o host pula quadros
+/// (e espera o próximo quadro completo) em vez de acumular atraso.
+#[derive(Default)]
+struct VideoOut {
+    in_flight: AtomicUsize,
+    need_key: AtomicBool,
+}
+
+/// Quadros a caminho de um espectador antes de começar a pular.
+const MAX_VIDEO_IN_FLIGHT: usize = 4;
 
 /// Estado compartilhado do host.
 pub struct Hub {
@@ -129,6 +143,75 @@ impl Hub {
                 let _ = c.conn.send_datagram(packet.clone());
             }
         }
+    }
+
+    /// Repassa um quadro da tela de `author` para quem está assistindo (no mesmo canal de voz).
+    /// Como na voz, o host não decodifica nada.
+    async fn relay_video(&self, author: i64, key: bool, h264: &[u8]) {
+        // Só quem está no mesmo canal de voz
+        let listeners: Vec<i64> = {
+            let voice = self.voice.lock().await;
+            let Some(me) = voice.get(&author).filter(|m| m.sharing) else { return };
+            voice.values().filter(|m| m.channel_id == me.channel_id).map(|m| m.user_id).collect()
+        };
+        let packet = bytes::Bytes::from(video_packet::relayed(author, key, h264));
+        for c in self.clients.lock().await.values() {
+            if c.watching != Some(author) || !listeners.contains(&c.user_id) || c.user_id == author {
+                continue;
+            }
+            let out = c.video.clone();
+            if key {
+                out.need_key.store(false, Ordering::Relaxed);
+            } else if out.need_key.load(Ordering::Relaxed) {
+                continue;
+            }
+            if out.in_flight.load(Ordering::Relaxed) >= MAX_VIDEO_IN_FLIGHT {
+                // Lento: pula este e espera o próximo quadro completo
+                out.need_key.store(true, Ordering::Relaxed);
+                continue;
+            }
+            out.in_flight.fetch_add(1, Ordering::Relaxed);
+            let (conn, packet) = (c.conn.clone(), packet.clone());
+            tokio::spawn(async move {
+                let sent = async {
+                    let mut s = conn.open_uni().await?;
+                    s.write_all(&packet).await?;
+                    s.finish()?;
+                    anyhow::Ok(())
+                }
+                .await;
+                if sent.is_err() {
+                    out.need_key.store(true, Ordering::Relaxed);
+                }
+                out.in_flight.fetch_sub(1, Ordering::Relaxed);
+            });
+        }
+    }
+
+    /// Esta conexão passa a assistir a tela de `target` (ou para, com `None`).
+    async fn watch(&self, conn_id: u64, user_id: i64, target: Option<i64>) -> Option<ServerMsg> {
+        if let Some(t) = target {
+            let voice = self.voice.lock().await;
+            let ok = match (voice.get(&user_id), voice.get(&t)) {
+                (Some(me), Some(them)) => me.channel_id == them.channel_id && them.sharing,
+                _ => false,
+            };
+            if !ok {
+                return Some(err(ErrorCode::NotFound, "essa pessoa não está compartilhando a tela na sua call"));
+            }
+        }
+        let mut clients = self.clients.lock().await;
+        if let Some(c) = clients.get_mut(&conn_id) {
+            c.watching = target;
+            c.video.need_key.store(true, Ordering::Relaxed);
+        }
+        // Quem compartilha manda um quadro completo para o novo espectador começar
+        if let Some(t) = target {
+            for c in clients.values().filter(|c| c.user_id == t) {
+                let _ = c.tx.send(ServerMsg::KeyframeNeeded);
+            }
+        }
+        None
     }
 
     /// Tira alguém do servidor: avisa a pessoa, fecha as conexões dela e avisa os outros.
@@ -341,7 +424,10 @@ async fn handle_connection(incoming: quinn::Incoming, hub: Arc<Hub>) -> Result<(
         Some(u) => permissions_of(&u, &server) & perm::MUTE_MEMBERS != 0,
         None => is_owner,
     };
-    hub.clients.lock().await.insert(conn_id, Client { user_id, is_admin, tx: tx.clone(), conn: conn.clone() });
+    hub.clients.lock().await.insert(
+        conn_id,
+        Client { user_id, is_admin, tx: tx.clone(), conn: conn.clone(), watching: None, video: Default::default() },
+    );
 
     let members = hub.members(is_admin).await?;
     let me = members.iter().find(|m| m.id == user_id).cloned().expect("acabei de registrar");
@@ -385,6 +471,19 @@ async fn handle_connection(incoming: quinn::Incoming, hub: Arc<Hub>) -> Result<(
         })
     };
 
+    // Quadros da tela compartilhada: uma stream por quadro
+    let video_task = {
+        let (hub, conn) = (hub.clone(), conn.clone());
+        tokio::spawn(async move {
+            while let Ok(mut s) = conn.accept_uni().await {
+                let Ok(d) = s.read_to_end(video_packet::MAX_FRAME).await else { continue };
+                if let Some((key, h264)) = video_packet::parse_client(&d) {
+                    hub.relay_video(user_id, key, h264).await;
+                }
+            }
+        })
+    };
+
     // Loop de leitura
     let mut limiter = RateLimiter::new(10.0, 5.0);
     let result = loop {
@@ -397,6 +496,13 @@ async fn handle_connection(incoming: quinn::Incoming, hub: Arc<Hub>) -> Result<(
             let _ = tx.send(err(ErrorCode::RateLimited, "calma! muitas mensagens em pouco tempo"));
             continue;
         }
+        // Assistir é por conexão (a mesma pessoa pode estar em dois PCs)
+        if let ClientMsg::WatchShare { user_id: target } = msg {
+            if let Some(e) = hub.watch(conn_id, user_id, target).await {
+                let _ = tx.send(e);
+            }
+            continue;
+        }
         if let Err(e) = handle_command(&hub, user_id, is_owner, msg, &tx).await {
             warn!("erro ao processar comando: {e:#}");
             let _ = tx.send(err(ErrorCode::Internal, "erro interno no host"));
@@ -406,6 +512,7 @@ async fn handle_connection(incoming: quinn::Incoming, hub: Arc<Hub>) -> Result<(
     // Saída (se foi removido, `remove_member` já tirou da lista e avisou todo mundo)
     let still_member = hub.clients.lock().await.remove(&conn_id).is_some();
     voice_task.abort();
+    video_task.abort();
     drop(tx);
     let _ = writer.await;
     db::touch_user(&hub.db, user_id, None).await?;
@@ -626,11 +733,34 @@ async fn handle_command(
             let forced = hub.voice_forced.lock().await.contains(&user_id);
             let mut voice = hub.voice.lock().await;
             let (muted, deafened) = voice.get(&user_id).map(|m| (m.muted, m.deafened)).unwrap_or((false, false));
-            voice.insert(user_id, VoiceMember { user_id, channel_id, muted, deafened, forced });
+            // Trocar de canal para o compartilhamento de tela
+            voice.insert(user_id, VoiceMember { user_id, channel_id, muted, deafened, forced, sharing: false });
             drop(voice);
             hub.broadcast_voice().await;
         }
         ClientMsg::LeaveVoice => hub.leave_voice(user_id).await,
+        ClientMsg::StartShare | ClientMsg::StopShare => {
+            let start = matches!(msg, ClientMsg::StartShare);
+            let mut voice = hub.voice.lock().await;
+            let Some(ch) = voice.get(&user_id).map(|m| m.channel_id) else {
+                return reply(err(ErrorCode::InvalidInput, "entre numa call para compartilhar a tela"));
+            };
+            let others = voice.values().filter(|m| m.channel_id == ch && m.sharing && m.user_id != user_id).count();
+            if start && others >= MAX_SHARES_PER_CHANNEL {
+                return reply(err(
+                    ErrorCode::InvalidInput,
+                    format!("já tem {MAX_SHARES_PER_CHANNEL} telas compartilhadas nesta call"),
+                ));
+            }
+            let m = voice.get_mut(&user_id).expect("acabei de ver");
+            if m.sharing == start {
+                return Ok(());
+            }
+            m.sharing = start;
+            drop(voice);
+            hub.broadcast_voice().await;
+        }
+        ClientMsg::WatchShare { .. } => {} // tratado no loop da conexão
         ClientMsg::VoiceFlags { muted, deafened } => {
             let changed = match hub.voice.lock().await.get_mut(&user_id) {
                 Some(m) if (m.muted, m.deafened) != (muted, deafened) => {

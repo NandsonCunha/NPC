@@ -16,7 +16,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::identity::PublicKey;
 
-pub const PROTOCOL_VERSION: u16 = 3;
+pub const PROTOCOL_VERSION: u16 = 4;
 pub const ALPN: &[u8] = b"npc/1";
 
 /// Porta padrão do host.
@@ -31,6 +31,9 @@ pub const MAX_ICON_BYTES: usize = 64 * 1024;
 pub const MAX_DESCRIPTION_CHARS: usize = 200;
 pub const MAX_CHANNELS: usize = 50;
 pub const MAX_ROLES: usize = 20;
+/// Telas compartilhadas ao mesmo tempo num canal de voz (o host repassa cada uma
+/// para quem assiste: muitas pesariam na internet de quem hospeda).
+pub const MAX_SHARES_PER_CHANNEL: usize = 4;
 
 /// Permissões dos cargos (bits). O dono tem todas.
 pub mod perm {
@@ -192,6 +195,68 @@ pub struct VoiceMember {
     pub deafened: bool,
     /// Mutado por um admin: não consegue se desmutar, e o host não repassa o áudio.
     pub forced: bool,
+    /// Compartilhando a tela.
+    pub sharing: bool,
+}
+
+/// Quadros de vídeo da tela compartilhada: cada quadro H.264 vai numa stream QUIC
+/// unidirecional própria (confiável, mas um quadro atrasado não segura os outros).
+///
+/// - cliente → host: `[VERSÃO][flags][h264...]`
+/// - host → cliente: `[VERSÃO][autor i64][flags][h264...]`
+///
+/// `flags` bit 0 = quadro completo (dá para começar a assistir por ele).
+pub mod video_packet {
+    pub const VERSION: u8 = 1;
+    /// Um quadro completo de 1080p fica em ~100-200 KB; o limite protege o host.
+    pub const MAX_FRAME: usize = 1024 * 1024;
+    pub const KEY: u8 = 1;
+
+    pub fn client(key: bool, h264: &[u8]) -> Vec<u8> {
+        let mut v = Vec::with_capacity(2 + h264.len());
+        v.push(VERSION);
+        v.push(if key { KEY } else { 0 });
+        v.extend_from_slice(h264);
+        v
+    }
+
+    /// `(é quadro completo, h264)`
+    pub fn parse_client(d: &[u8]) -> Option<(bool, &[u8])> {
+        if d.len() < 3 || d[0] != VERSION || d.len() > MAX_FRAME {
+            return None;
+        }
+        Some((d[1] & KEY != 0, &d[2..]))
+    }
+
+    pub fn relayed(author: i64, key: bool, h264: &[u8]) -> Vec<u8> {
+        let mut v = Vec::with_capacity(10 + h264.len());
+        v.push(VERSION);
+        v.extend_from_slice(&author.to_be_bytes());
+        v.push(if key { KEY } else { 0 });
+        v.extend_from_slice(h264);
+        v
+    }
+
+    pub fn parse_relayed(d: &[u8]) -> Option<(i64, bool, &[u8])> {
+        if d.len() < 11 || d[0] != VERSION {
+            return None;
+        }
+        let author = i64::from_be_bytes(d[1..9].try_into().ok()?);
+        Some((author, d[9] & KEY != 0, &d[10..]))
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+        #[test]
+        fn ida_e_volta() {
+            let c = client(true, b"abc");
+            assert_eq!(parse_client(&c), Some((true, &b"abc"[..])));
+            let r = relayed(42, false, b"xyz");
+            assert_eq!(parse_relayed(&r), Some((42, false, &b"xyz"[..])));
+            assert_eq!(parse_client(&[9, 0, 1]), None);
+        }
+    }
 }
 
 /// Pacotes de voz: datagramas QUIC (não confiáveis, sem fila), um a cada 20 ms com áudio Opus.
@@ -403,6 +468,14 @@ pub enum ClientMsg {
     RevokeInvite {
         code: String,
     },
+    /// Começar/parar de compartilhar a tela (precisa estar num canal de voz).
+    StartShare,
+    StopShare,
+    /// Assistir a tela de alguém do mesmo canal de voz (`None` = parar de assistir).
+    /// Só quem assiste recebe o vídeo.
+    WatchShare {
+        user_id: Option<i64>,
+    },
     Ping,
 }
 
@@ -455,6 +528,8 @@ pub enum ServerMsg {
     /// Canais criados, renomeados, apagados ou reordenados (lista completa).
     ChannelsUpdated(Vec<Channel>),
     Invites(Vec<InviteInfo>),
+    /// Para quem compartilha: alguém começou a assistir, mande um quadro completo.
+    KeyframeNeeded,
     Pong,
 }
 

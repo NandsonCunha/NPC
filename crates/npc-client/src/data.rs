@@ -368,6 +368,7 @@ impl ServerConn {
             | ServerMsg::InviteCreated { .. }
             | ServerMsg::Bans(_)
             | ServerMsg::Invites(_)
+            | ServerMsg::KeyframeNeeded
             | ServerMsg::Pong
             | ServerMsg::Challenge { .. }
             | ServerMsg::Welcome(_) => Changed::default(),
@@ -425,6 +426,14 @@ pub struct VoicePrefs {
     pub volumes: HashMap<String, f32>,
     /// Silenciadas só para mim.
     pub muted: HashSet<String>,
+    /// Eu mesmo: mutado / ensurdecido (vale para a próxima call também).
+    #[serde(default)]
+    pub self_muted: bool,
+    #[serde(default)]
+    pub self_deafened: bool,
+    /// Filtro de ruído desligado (o padrão é ligado).
+    #[serde(default)]
+    pub noise_filter_off: bool,
 }
 
 impl VoicePrefs {

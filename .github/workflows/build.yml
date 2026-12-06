@@ -66,7 +66,7 @@ jobs:
       - uses: actions/checkout@v4
 
       - name: Bibliotecas do sistema
-        run: sudo apt-get update && sudo apt-get install -y libfontconfig1-dev libfreetype-dev libasound2-dev libxkbcommon-dev cmake pkg-config
+        run: sudo apt-get update && sudo apt-get install -y libfontconfig1-dev libfreetype-dev libasound2-dev libxkbcommon-dev cmake pkg-config libpipewire-0.3-dev libspa-0.2-dev clang libclang-dev libgbm-dev libxcb1-dev libxcb-randr0-dev libxcb-shm0-dev libdbus-1-dev
 
       - uses: dtolnay/rust-toolchain@stable
 

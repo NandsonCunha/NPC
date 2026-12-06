@@ -75,7 +75,13 @@ export global AppState {
     in-out property <string> voice-channel-name;
     in-out property <bool> muted: false;
     in-out property <bool> deafened: false;
-    in-out property <bool> sharing: false;
+    in-out property <bool> sharing: false;           // estou compartilhando a minha tela
+    // Assistindo a tela de alguém (id na call; -1 = nada)
+    in-out property <int> watching: -1;
+    in property <string> watching-name;
+    in property <image> share-frame;
+    in property <bool> share-has-frame: false;
+    in property <string> share-info;                 // "1280×720"
     in-out property <bool> call-minimized: false;    // call aberta, mas só a janelinha no canto
     in property <bool> force-muted: false;           // um admin me mutou na call
 
@@ -93,7 +99,13 @@ export global AppState {
     in-out property <bool> login-busy: false;
     in-out property <string> login-error;
     in-out property <bool> push-to-talk: false;
-    in-out property <bool> noise-suppression: true;
+    in-out property <bool> noise-suppression: true;  // filtro de ruído do microfone
+    // Teste de microfone
+    in property <float> mic-level: 0;                // 0..1
+    in property <bool> mic-speaking: false;
+    in property <string> mic-name;
+    in property <string> speaker-name;
+    in property <string> mic-error;
 
     callback open-server(int);
     callback go-home();
@@ -104,6 +116,11 @@ export global AppState {
     callback toggle-mute();
     callback toggle-deafen();
     callback toggle-share();
+    callback watch-share(int);
+    callback stop-watching();
+    callback set-noise-filter(bool);
+    callback open-mic-test();
+    callback close-mic-test();
     callback set-peer-volume(int, float);            // id, volume (0..2), só para mim
     callback toggle-peer-local-mute(int);            // silenciar/ouvir alguém só para mim
     callback force-mute-peer(int, bool);             // admin: mutar alguém na call

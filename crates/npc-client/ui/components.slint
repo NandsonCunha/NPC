@@ -88,6 +88,7 @@ export struct VoiceParticipant {
     volume: float,       // só para mim: 0..2 (1 = normal)
     local-muted: bool,   // silenciado só para mim
     can-moderate: bool,  // sou o dono e não é eu: posso mutar/desconectar
+    sharing: bool,       // compartilhando a tela
 }
 
 // Controle deslizante de volume (0 a 2 = 0% a 200%)

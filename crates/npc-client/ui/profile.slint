@@ -230,7 +230,7 @@ export component ProfilePage inherits Rectangle {
                             Switch {
                                 y: (parent.height - self.height) / 2;
                                 checked: AppState.noise-suppression;
-                                toggled(v) => { AppState.noise-suppression = v; }
+                                toggled(v) => { AppState.set-noise-filter(v); }
                             }
                         }
                     }

@@ -33,6 +33,7 @@ slint::include_modules!();
 mod demo;
 mod profile;
 mod settings;
+mod share;
 mod snapshot;
 mod ui_models;
 mod util;
@@ -64,6 +65,12 @@ struct Ctx {
     voice: Option<VoiceEngine>,
     /// Volume de cada pessoa na call, só para mim.
     voice_prefs: VoicePrefs,
+    /// Microfone aberto só para o teste (fora da call).
+    mic_test: Option<VoiceEngine>,
+    /// Compartilhando a minha tela / assistindo a de alguém.
+    sharer: Option<npc_client::screen::Sharer>,
+    share_announced: bool,
+    viewer: Option<npc_client::screen::Viewer>,
 }
 
 impl Ctx {
@@ -90,6 +97,9 @@ impl Ctx {
     /// Sai da call: avisa o host, fecha microfone/alto-falante e limpa a tela da call.
     fn stop_voice(&mut self, ui: &AppWindow) {
         let app = ui.global::<AppState>();
+        // Sair da call encerra a tela compartilhada e a que eu assistia
+        share::stop_share(self, &app);
+        share::stop_watching(self, &app);
         let vs = app.get_voice_server();
         if let Some(s) = (vs >= 0).then(|| self.data.servers.get_mut(vs as usize)).flatten() {
             if !self.demo {
@@ -109,6 +119,11 @@ impl Ctx {
     }
 
     /// Servidor da call atual (índice).
+    fn voice_server_index(&self, app: &AppState) -> Option<usize> {
+        let vs = app.get_voice_server();
+        (vs >= 0 && (vs as usize) < self.data.servers.len()).then_some(vs as usize)
+    }
+
     fn voice_server(&self, ui: &AppWindow) -> Option<usize> {
         let vs = ui.global::<AppState>().get_voice_server();
         (vs >= 0 && (vs as usize) < self.data.servers.len()).then_some(vs as usize)
@@ -132,6 +147,12 @@ impl Ctx {
     fn send_voice_flags(&mut self, ui: &AppWindow) {
         let app = ui.global::<AppState>();
         let (muted, deafened) = (app.get_muted(), app.get_deafened());
+        // Fica salvo: a próxima call (e o próximo login) começa igual
+        if (self.voice_prefs.self_muted, self.voice_prefs.self_deafened) != (muted, deafened) {
+            self.voice_prefs.self_muted = muted;
+            self.voice_prefs.self_deafened = deafened;
+            self.save_voice_prefs();
+        }
         if let Some(v) = &self.voice {
             v.set_muted(muted);
             v.set_deafened(deafened);
@@ -286,6 +307,13 @@ fn render_invite(app: &AppState, c: &mut Ctx) {
     app.set_invite_busy(false);
 }
 
+/// Mudo, ensurdecido e filtro de ruído salvos desta conta.
+fn apply_my_voice(app: &AppState, prefs: &VoicePrefs) {
+    app.set_muted(prefs.self_muted || prefs.self_deafened);
+    app.set_deafened(prefs.self_deafened);
+    app.set_noise_suppression(!prefs.noise_filter_off);
+}
+
 fn redraw(ui: &AppWindow, ctx: &Ctx) {
     refresh(ui, &ctx.data, &ctx.me());
     refresh_voice(ui, ctx);
@@ -392,6 +420,10 @@ fn main() -> Result<(), slint::PlatformError> {
         invite_routes: vec![],
         voice: None,
         voice_prefs: VoicePrefs::default(),
+        mic_test: None,
+        sharer: None,
+        share_announced: false,
+        viewer: None,
     }));
 
     // A rede chama `emit` (de outra thread): guarda o evento e acorda a interface.
@@ -422,7 +454,9 @@ fn main() -> Result<(), slint::PlatformError> {
             app.set_my_username(user.into());
             app.set_my_fingerprint(pk.fingerprint().into());
             app.set_logged_in(true);
-            if let Some(w) = c.connect_saved().into_iter().next() {
+            let warning = c.connect_saved().into_iter().next();
+            apply_my_voice(&app, &c.voice_prefs);
+            if let Some(w) = warning {
                 eprintln!("{w}");
                 app.set_toast(w.into());
             }
@@ -450,6 +484,12 @@ fn main() -> Result<(), slint::PlatformError> {
                     if app.get_dialog() == "invite" && app.get_current_server() == idx as i32 {
                         c.invite_code = Some((id, code.clone()));
                         render_invite(&app, &mut c);
+                    }
+                    continue;
+                }
+                if let NetEvent::Msg(ServerMsg::KeyframeNeeded) = &ev {
+                    if let Some(s) = &c.sharer {
+                        s.request_key();
                     }
                     continue;
                 }
@@ -491,7 +531,11 @@ fn main() -> Result<(), slint::PlatformError> {
                 let voice_before = matches!(ev, NetEvent::Msg(ServerMsg::VoiceStates(_)))
                     .then(|| my_voice(&c.data.servers[idx]))
                     .flatten();
+                let voice_changed = matches!(ev, NetEvent::Msg(ServerMsg::VoiceStates(_)));
                 let changed = c.data.servers[idx].apply(ev);
+                if voice_changed && app.get_voice_server() == idx as i32 {
+                    share::check_watching(&mut c, &app);
+                }
                 if server_updated && app.get_page() == "settings" && app.get_current_server() == idx as i32 {
                     settings::load_fields(&app, &c.data.servers[idx]);
                 }
@@ -531,6 +575,13 @@ fn main() -> Result<(), slint::PlatformError> {
                     s.send(ClientMsg::JoinVoice { channel_id: ch });
                     if muted || deafened {
                         s.send(ClientMsg::VoiceFlags { muted, deafened });
+                    }
+                    // A tela também volta: a minha e a que eu assistia
+                    if c.share_announced {
+                        c.data.servers[idx].send(ClientMsg::StartShare);
+                    }
+                    if let Some(author) = c.viewer.as_ref().map(|v| v.author) {
+                        c.data.servers[idx].send(ClientMsg::WatchShare { user_id: Some(author) });
                     }
                 }
                 if app.get_voice_server() == idx as i32 && matches!(c.data.servers[idx].status, ConnStatus::Failed(_)) {
@@ -812,6 +863,7 @@ fn main() -> Result<(), slint::PlatformError> {
     });
 
     settings::install(&ui, &ctx);
+    share::install(&ui, &ctx);
 
     app.on_invite_route_changed({
         let (ui, ctx) = (ui.as_weak(), ctx.clone());
@@ -979,6 +1031,7 @@ fn main() -> Result<(), slint::PlatformError> {
                     speaking: false,
                     muted: app.get_muted(),
                     me: true,
+                    sharing: false,
                 }];
                 // Demonstração: todo mundo na call, com um exemplo de cada situação
                 for m in s.members.iter().filter(|m| Some(m.id) != my_id).take(8) {
@@ -995,6 +1048,7 @@ fn main() -> Result<(), slint::PlatformError> {
                         speaking: false,
                         muted: n == "Rafa",
                         me: false,
+                        sharing: n == "Lucas",
                     });
                 }
                 app.set_voice_channel_name(label.into());
@@ -1032,8 +1086,14 @@ fn main() -> Result<(), slint::PlatformError> {
             }
             if c.voice.is_none() {
                 let Some(link) = c.data.servers[idx].voice_link.clone() else { return };
+                // O teste de microfone solta o microfone para a call
+                c.mic_test = None;
+                if app.get_dialog() == "mic-test" {
+                    app.set_dialog(SharedString::new());
+                }
                 match VoiceEngine::start(link.out.clone()) {
                     Ok(engine) => {
+                        engine.set_noise_filter(app.get_noise_suppression());
                         if let Some(w) = &engine.warning {
                             app.set_toast(w.as_str().into());
                         }
@@ -1172,9 +1232,78 @@ fn main() -> Result<(), slint::PlatformError> {
         }
     });
 
-    app.on_toggle_share({
-        let ui = ui.as_weak();
-        move || ui.unwrap().global::<AppState>().set_toast("Compartilhar tela: em breve (P2)".into())
+    app.on_set_noise_filter({
+        let (ui, ctx) = (ui.as_weak(), ctx.clone());
+        move |on| {
+            let ui = ui.unwrap();
+            ui.global::<AppState>().set_noise_suppression(on);
+            let mut c = ctx.borrow_mut();
+            for v in c.voice.iter().chain(c.mic_test.iter()) {
+                v.set_noise_filter(on);
+            }
+            c.voice_prefs.noise_filter_off = !on;
+            c.save_voice_prefs();
+        }
+    });
+
+    // Teste de microfone: usa o motor da call se estiver numa; senão abre só para medir
+    let mic_timer = Rc::new(Timer::default());
+    app.on_open_mic_test({
+        let (ui, ctx, timer) = (ui.as_weak(), ctx.clone(), mic_timer.clone());
+        move || {
+            let ui_s = ui.unwrap();
+            let app = ui_s.global::<AppState>();
+            let (mic, speaker) = npc_client::voice::device_names();
+            app.set_mic_name(mic.unwrap_or_default().into());
+            app.set_speaker_name(speaker.unwrap_or_default().into());
+            app.set_mic_level(0.0);
+            app.set_mic_speaking(false);
+            app.set_mic_error(SharedString::new());
+            app.set_dialog("mic-test".into());
+            {
+                let mut c = ctx.borrow_mut();
+                if c.demo {
+                    app.set_mic_error("No modo demonstração o microfone não é aberto.".into());
+                    return;
+                }
+                if c.voice.is_none() {
+                    match VoiceEngine::mic_test() {
+                        Ok(v) => {
+                            v.set_noise_filter(app.get_noise_suppression());
+                            c.mic_test = Some(v);
+                        }
+                        Err(e) => {
+                            app.set_mic_error(format!("{e:#}").into());
+                            return;
+                        }
+                    }
+                }
+            }
+            let (ui, ctx) = (ui.clone(), ctx.clone());
+            timer.start(TimerMode::Repeated, std::time::Duration::from_millis(50), move || {
+                let Some(ui) = ui.upgrade() else { return };
+                let app = ui.global::<AppState>();
+                let Ok(mut c) = ctx.try_borrow_mut() else { return };
+                if app.get_dialog() != "mic-test" {
+                    c.mic_test = None; // fechou a janelinha: solta o microfone
+                    return;
+                }
+                let Some(v) = c.voice.as_ref().or(c.mic_test.as_ref()) else { return };
+                let level = v.my_level();
+                // -60 dB (silêncio) .. 0 dB (máximo) → 0..1
+                let db = 20.0 * level.max(1e-6).log10();
+                app.set_mic_level(((db + 60.0) / 60.0).clamp(0.0, 1.0));
+                app.set_mic_speaking(v.me_speaking());
+            });
+        }
+    });
+    app.on_close_mic_test({
+        let (ui, ctx, timer) = (ui.as_weak(), ctx.clone(), mic_timer.clone());
+        move || {
+            timer.stop();
+            ctx.borrow_mut().mic_test = None;
+            ui.unwrap().global::<AppState>().set_dialog(SharedString::new());
+        }
     });
 
     // ---------- Perfil ----------
@@ -1290,6 +1419,7 @@ fn main() -> Result<(), slint::PlatformError> {
                 app.set_my_initials(initials(&name).into());
             }
             let warnings = c.connect_saved();
+            apply_my_voice(&app, &c.voice_prefs);
             app.set_logged_in(true);
             app.set_toast(warnings.into_iter().next().unwrap_or_else(|| format!("Bem-vindo, @{user}!")).into());
             redraw(&ui, &c);
@@ -1329,6 +1459,32 @@ fn main() -> Result<(), slint::PlatformError> {
             match step.trim() {
                 "server" => app.invoke_open_server(0),
                 "server2" => app.invoke_open_server(1),
+                "mic-test" => app.invoke_open_mic_test(),
+                "watch" => {
+                    // Lucas compartilhando: uma "tela" de exemplo
+                    let lucas =
+                        ctx.borrow().data.servers[0].members.iter().find(|m| m.display_name == "Lucas").map(|m| m.id);
+                    if let Some(id) = lucas {
+                        app.invoke_watch_share(id as i32);
+                        let (w, h) = (1280u32, 720u32);
+                        let mut buf = slint::SharedPixelBuffer::<slint::Rgba8Pixel>::new(w, h);
+                        for (i, px) in buf.make_mut_slice().iter_mut().enumerate() {
+                            let (x, y) = (i as u32 % w, i as u32 / w);
+                            let bar = y < 40 || x < 220;
+                            *px = if bar {
+                                slint::Rgba8Pixel { r: 30, g: 32, b: 48, a: 255 }
+                            } else if (x / 60 + y / 60) % 2 == 0 {
+                                slint::Rgba8Pixel { r: 60, g: 140, b: 90, a: 255 }
+                            } else {
+                                slint::Rgba8Pixel { r: 70, g: 160, b: 100, a: 255 }
+                            };
+                        }
+                        app.set_share_frame(slint::Image::from_rgba8(buf));
+                        app.set_share_has_frame(true);
+                        app.set_share_info("1280×720".into());
+                    }
+                }
+                "muted" => app.invoke_toggle_mute(),
                 "voice" => {
                     let voice =
                         ctx.borrow().data.servers.first().and_then(|s| {

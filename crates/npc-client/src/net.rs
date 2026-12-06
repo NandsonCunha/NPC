@@ -14,7 +14,9 @@ use std::time::Duration;
 
 use npc_common::client::Session;
 use npc_common::net::{read_frame, write_frame};
-use npc_common::protocol::{ChannelKind, ClientMsg, ErrorCode, ServerError, ServerMsg, Welcome, voice_packet};
+use npc_common::protocol::{
+    ChannelKind, ClientMsg, ErrorCode, ServerError, ServerMsg, Welcome, video_packet, voice_packet,
+};
 use npc_common::{Identity, Invite};
 use tokio::sync::mpsc;
 
@@ -44,7 +46,16 @@ pub type Emit = Arc<dyn Fn(u64, NetEvent) + Send + Sync>;
 pub struct VoiceLink {
     pub out: mpsc::UnboundedSender<Vec<u8>>,
     pub sink: Arc<std::sync::Mutex<Option<crate::voice::Incoming>>>,
+    /// Tela compartilhada: quadros para enviar (fila curta: se encher, o quadro se perde)...
+    pub video_out: mpsc::Sender<Vec<u8>>,
+    /// ... quem recebe os quadros que chegam ...
+    pub video_sink: Arc<std::sync::Mutex<Option<crate::screen::VideoIncoming>>>,
+    /// ... e o aviso de "perdi um quadro, mande um completo".
+    pub need_key: Arc<std::sync::atomic::AtomicBool>,
 }
+
+/// Quadros enviados ainda a caminho antes de começar a pular.
+const VIDEO_IN_FLIGHT: usize = 3;
 
 pub struct Net {
     rt: tokio::runtime::Runtime,
@@ -90,8 +101,21 @@ impl Net {
     ) -> (mpsc::UnboundedSender<ClientMsg>, VoiceLink) {
         let (tx, rx) = mpsc::unbounded_channel();
         let (vtx, vrx) = mpsc::unbounded_channel();
-        let link = VoiceLink { out: vtx, sink: Arc::new(std::sync::Mutex::new(None)) };
-        let voice = VoiceIo { rx: vrx, sink: link.sink.clone() };
+        let (video_tx, video_rx) = mpsc::channel(4);
+        let link = VoiceLink {
+            out: vtx,
+            sink: Arc::new(std::sync::Mutex::new(None)),
+            video_out: video_tx,
+            video_sink: Arc::new(std::sync::Mutex::new(None)),
+            need_key: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+        };
+        let voice = VoiceIo {
+            rx: vrx,
+            sink: link.sink.clone(),
+            video_rx,
+            video_sink: link.video_sink.clone(),
+            need_key: link.need_key.clone(),
+        };
         self.rt.spawn(run(id, invite, identity, display_name, first_join, rx, voice, emit));
         (tx, link)
     }
@@ -137,6 +161,9 @@ pub fn describe(e: &anyhow::Error) -> String {
 struct VoiceIo {
     rx: mpsc::UnboundedReceiver<Vec<u8>>,
     sink: Arc<std::sync::Mutex<Option<crate::voice::Incoming>>>,
+    video_rx: mpsc::Receiver<Vec<u8>>,
+    video_sink: Arc<std::sync::Mutex<Option<crate::screen::VideoIncoming>>>,
+    need_key: Arc<std::sync::atomic::AtomicBool>,
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -203,6 +230,22 @@ async fn run(
                     })
                 };
 
+                // Quadros de tela que chegam (uma stream por quadro)
+                let video_reader = {
+                    let (conn, sink) = (conn.clone(), voice.video_sink.clone());
+                    tokio::spawn(async move {
+                        while let Ok(d) = npc_common::client::read_video(&conn).await {
+                            if let Some((author, key, h264)) = video_packet::parse_relayed(&d) {
+                                let f = sink.lock().unwrap().clone();
+                                if let Some(f) = f {
+                                    f(author, key, h264);
+                                }
+                            }
+                        }
+                    })
+                };
+                let in_flight = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+
                 let reason = if !ok {
                     "falha ao enviar".to_string()
                 } else {
@@ -210,6 +253,22 @@ async fn run(
                         tokio::select! {
                             Some(pkt) = voice.rx.recv() => {
                                 let _ = conn.send_datagram(pkt.into());
+                            }
+                            Some(frame) = voice.video_rx.recv() => {
+                                use std::sync::atomic::Ordering;
+                                // Internet lenta: pula e pede um quadro completo
+                                if in_flight.load(Ordering::Relaxed) >= VIDEO_IN_FLIGHT {
+                                    voice.need_key.store(true, Ordering::Relaxed);
+                                    continue;
+                                }
+                                in_flight.fetch_add(1, Ordering::Relaxed);
+                                let (conn, in_flight, need_key) = (conn.clone(), in_flight.clone(), voice.need_key.clone());
+                                tokio::spawn(async move {
+                                    if npc_common::client::send_video(&conn, &frame).await.is_err() {
+                                        need_key.store(true, Ordering::Relaxed);
+                                    }
+                                    in_flight.fetch_sub(1, Ordering::Relaxed);
+                                });
                             }
                             r = &mut reader => {
                                 if let Ok(Some(why)) = r {
@@ -238,6 +297,7 @@ async fn run(
                 };
                 reader.abort();
                 voice_reader.abort();
+                video_reader.abort();
                 conn.close(0u32.into(), b"reconectando");
                 drop(endpoint);
                 emit(id, NetEvent::Disconnected(reason));
@@ -266,6 +326,7 @@ async fn run(
                 _ = &mut deadline => break,
                 cmd = cmd_rx.recv() => if cmd.is_none() { return },   // comandos offline são descartados
                 Some(_) = voice.rx.recv() => {}                        // voz sem conexão: descarta
+                Some(_) = voice.video_rx.recv() => {}
             }
         }
     }

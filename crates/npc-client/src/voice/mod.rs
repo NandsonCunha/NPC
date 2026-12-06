@@ -34,6 +34,8 @@ struct Shared {
     volumes: Mutex<HashMap<i64, f32>>,
     muted: AtomicBool,
     deafened: AtomicBool,
+    /// Filtro de ruído no microfone (ventilador, teclado...).
+    noise_filter: AtomicBool,
     /// Meu nível (f32 em bits) e se estou transmitindo.
     my_level: AtomicU32,
     speaking: AtomicBool,
@@ -77,6 +79,7 @@ impl VoiceEngine {
             volumes: Mutex::new(HashMap::new()),
             muted: AtomicBool::new(false),
             deafened: AtomicBool::new(false),
+            noise_filter: AtomicBool::new(true),
             my_level: AtomicU32::new(0),
             speaking: AtomicBool::new(false),
         });
@@ -112,6 +115,20 @@ impl VoiceEngine {
         self.shared.muted.store(muted, Ordering::Relaxed);
     }
 
+    pub fn set_noise_filter(&self, on: bool) {
+        self.shared.noise_filter.store(on, Ordering::Relaxed);
+    }
+
+    /// Só o microfone, para o teste fora da call: mede o nível e não envia nada.
+    pub fn mic_test() -> Result<Self> {
+        let (send, _) = tokio::sync::mpsc::unbounded_channel();
+        let engine = Self::start(send)?;
+        match &engine.warning {
+            Some(w) => Err(anyhow!("{w}")),
+            None => Ok(engine),
+        }
+    }
+
     pub fn set_deafened(&self, deafened: bool) {
         self.shared.deafened.store(deafened, Ordering::Relaxed);
         if deafened {
@@ -141,6 +158,28 @@ impl VoiceEngine {
 
     pub fn my_level(&self) -> f32 {
         f32::from_bits(self.shared.my_level.load(Ordering::Relaxed))
+    }
+}
+
+/// Nomes do microfone e da saída de som padrão.
+pub fn device_names() -> (Option<String>, Option<String>) {
+    let host = cpal::default_host();
+    let name = |d: Option<cpal::Device>| d.and_then(|d| d.description().ok()).map(|x| x.to_string());
+    (name(host.default_input_device()), name(host.default_output_device()))
+}
+
+/// Tira o ruído de fundo de um quadro de 20 ms (o RNNoise trabalha em pedaços de 10 ms,
+/// na escala de amostras de 16 bits).
+fn denoise_frame(state: &mut nnnoiseless::DenoiseState, frame: &mut [f32], clean: &mut [f32; FRAME]) {
+    const N: usize = nnnoiseless::DenoiseState::FRAME_SIZE;
+    for v in frame.iter_mut() {
+        *v *= 32767.0;
+    }
+    for (inp, out) in frame.chunks_exact(N).zip(clean.chunks_exact_mut(N)) {
+        state.process_frame(out, inp);
+    }
+    for (v, c) in frame.iter_mut().zip(clean.iter()) {
+        *v = (c / 32767.0).clamp(-1.0, 1.0);
     }
 }
 
@@ -181,6 +220,8 @@ fn build_input(host: &cpal::Host, shared: Arc<Shared>, send: UnboundedSender<Vec
     let mut mono = Vec::with_capacity(4096);
     let mut pending: Vec<f32> = Vec::with_capacity(4096);
     let mut vad = Vad::new();
+    let mut denoise = nnnoiseless::DenoiseState::new();
+    let mut clean = [0f32; FRAME];
     let mut seq: u16 = 0;
     let mut opus_buf = vec![0u8; voice_packet::MAX_OPUS];
 
@@ -197,7 +238,10 @@ fn build_input(host: &cpal::Host, shared: Arc<Shared>, send: UnboundedSender<Vec
         }
         resampler.process(&mono, &mut pending);
         while pending.len() >= FRAME {
-            let frame: Vec<f32> = pending.drain(..FRAME).collect();
+            let mut frame: Vec<f32> = pending.drain(..FRAME).collect();
+            if shared.noise_filter.load(Ordering::Relaxed) {
+                denoise_frame(&mut denoise, &mut frame, &mut clean);
+            }
             let level = rms(&frame);
             shared.my_level.store(level.to_bits(), Ordering::Relaxed);
             let talking = vad.active(level) && !shared.muted.load(Ordering::Relaxed);
@@ -301,6 +345,33 @@ fn build_output(host: &cpal::Host, shared: Arc<Shared>) -> Result<Stream> {
 }
 
 #[cfg(test)]
+mod denoise_tests {
+    use super::*;
+
+    #[test]
+    fn filtro_tira_chiado_constante() {
+        // Chiado (ruído branco fraco): depois de alguns quadros o filtro baixa bem o nível
+        let mut state = nnnoiseless::DenoiseState::new();
+        let mut clean = [0f32; FRAME];
+        let mut x: u32 = 12345;
+        let mut noise = || {
+            x ^= x << 13;
+            x ^= x >> 17;
+            x ^= x << 5;
+            (x as f32 / u32::MAX as f32 - 0.5) * 0.05
+        };
+        let mut last = (0.0, 0.0);
+        for _ in 0..100 {
+            let mut frame: Vec<f32> = (0..FRAME).map(|_| noise()).collect();
+            let before = rms(&frame);
+            denoise_frame(&mut state, &mut frame, &mut clean);
+            last = (before, rms(&frame));
+        }
+        assert!(last.1 < last.0 * 0.8, "antes {} depois {}", last.0, last.1);
+    }
+}
+
+#[cfg(test)]
 mod tests {
     use super::*;
 
@@ -312,6 +383,7 @@ mod tests {
             volumes: Mutex::new(HashMap::new()),
             muted: AtomicBool::new(false),
             deafened: AtomicBool::new(false),
+            noise_filter: AtomicBool::new(false),
             my_level: AtomicU32::new(0),
             speaking: AtomicBool::new(false),
         };
@@ -351,6 +423,7 @@ mod volume_tests {
             volumes: Mutex::new(HashMap::new()),
             muted: AtomicBool::new(false),
             deafened: AtomicBool::new(false),
+            noise_filter: AtomicBool::new(false),
             my_level: AtomicU32::new(0),
             speaking: AtomicBool::new(false),
         };

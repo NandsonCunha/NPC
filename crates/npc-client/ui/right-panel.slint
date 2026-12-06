@@ -74,6 +74,44 @@ component Tile inherits Rectangle {
         y: (parent.height - self.height) / 2 - 10px;
         opacity: p.local-muted ? 0.45 : 1;
     }
+    // Compartilhando a tela: selo "AO VIVO" e, para os outros, o botão de assistir
+    if p.sharing: Rectangle {
+        x: 8px;
+        y: 8px;
+        width: live.preferred-width + 12px;
+        height: 20px;
+        border-radius: 4px;
+        background: Theme.danger;
+        live := Text { text: "AO VIVO"; color: #ffffff; font-size: 10px; font-weight: 800; }
+    }
+    if p.sharing && !p.me: Rectangle {
+        x: (parent.width - self.width) / 2;
+        y: (parent.height - self.height) / 2 - 10px;
+        width: watch-row.preferred-width + 20px;
+        height: 32px;
+        border-radius: 16px;
+        background: watch-ta.has-hover ? Theme.accent : Theme.accent.with-alpha(0.85);
+        visible: hover.has-hover || AppState.watching == p.id;
+        watch-ta := TouchArea {
+            mouse-cursor: pointer;
+            clicked => {
+                if AppState.watching == p.id { AppState.stop-watching(); } else { AppState.watch-share(p.id); }
+            }
+        }
+        watch-row := HorizontalLayout {
+            padding-left: 10px;
+            padding-right: 10px;
+            spacing: 6px;
+            Icon { y: (parent.height - self.height) / 2; source: @image-url("icons/monitor.svg"); width: 14px; height: 14px; tint: #ffffff; }
+            Text {
+                text: AppState.watching == p.id ? "Assistindo" : "Assistir";
+                color: #ffffff;
+                font-weight: 700;
+                font-size: 12px;
+                vertical-alignment: center;
+            }
+        }
+    }
     HorizontalLayout {
         y: parent.height - 32px;
         height: 26px;
@@ -153,6 +191,7 @@ component CallControls inherits Rectangle {
         if !compact: IconButton {
             size: button;
             icon: @image-url("icons/monitor.svg");
+            toggled: AppState.sharing;
             tooltip: AppState.sharing ? "Parar de compartilhar" : "Compartilhar tela";
             clicked => { AppState.toggle-share(); }
         }

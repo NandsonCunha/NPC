@@ -1,0 +1,72 @@
+import { Theme } from "theme.slint";
+import { AppState } from "state.slint";
+import { Icon, Button } from "components.slint";
+
+// Tela de alguém da call, no lugar do chat
+export component ScreenView inherits Rectangle {
+    background: #000000;
+    VerticalLayout {
+        Rectangle {
+            height: 52px;
+            background: Theme.surface;
+            HorizontalLayout {
+                padding-left: 20px;
+                padding-right: 12px;
+                spacing: 10px;
+                Rectangle {
+                    y: (parent.height - self.height) / 2;
+                    width: live.preferred-width + 12px;
+                    height: 20px;
+                    border-radius: 4px;
+                    background: Theme.danger;
+                    live := Text { text: "AO VIVO"; color: #ffffff; font-size: 10px; font-weight: 800; }
+                }
+                Text {
+                    text: "Tela de " + AppState.watching-name;
+                    color: Theme.text;
+                    font-size: 16px;
+                    font-weight: 700;
+                    vertical-alignment: center;
+                    overflow: elide;
+                    horizontal-stretch: 1;
+                }
+                Text {
+                    text: AppState.share-info;
+                    color: Theme.text-faint;
+                    font-size: Theme.font-small;
+                    vertical-alignment: center;
+                }
+                Button {
+                    y: (parent.height - self.height) / 2;
+                    text: "Parar de assistir";
+                    clicked => { AppState.stop-watching(); }
+                }
+            }
+        }
+        Rectangle {
+            vertical-stretch: 1;
+            if AppState.share-has-frame: Image {
+                width: parent.width;
+                height: parent.height;
+                source: AppState.share-frame;
+                image-fit: contain;
+            }
+            if !AppState.share-has-frame: VerticalLayout {
+                alignment: center;
+                spacing: 8px;
+                Icon {
+                    x: (parent.width - self.width) / 2;
+                    source: @image-url("icons/monitor.svg");
+                    width: 40px;
+                    height: 40px;
+                    tint: Theme.text-faint;
+                }
+                Text {
+                    text: "Esperando a imagem...";
+                    color: Theme.text-faint;
+                    horizontal-alignment: center;
+                }
+            }
+        }
+    }
+}

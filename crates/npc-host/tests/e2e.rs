@@ -518,3 +518,51 @@ async fn configuracoes_cargos_canais_e_trancar() {
 
     t.running.shutdown().await;
 }
+
+#[tokio::test]
+async fn tela_compartilhada_so_para_quem_assiste() {
+    let t = setup().await;
+    let inv = t.invite(None, None).await;
+    let mut owner = Session::connect(&t.no_code(), &t.owner, "Marina").await.unwrap();
+    let mut l = Session::connect(&inv, &Identity::generate(), "Lucas").await.unwrap();
+    let mut b = Session::connect(&inv, &Identity::generate(), "Bia").await.unwrap();
+    let voz = owner.welcome.channels.iter().find(|c| c.kind == ChannelKind::Voice).unwrap().id;
+    let owner_id = owner.welcome.me.id;
+
+    // Fora da call não compartilha
+    owner.send(&ClientMsg::StartShare).await.unwrap();
+    expect(&mut owner, |m| matches!(m, ServerMsg::Error { code: ErrorCode::InvalidInput, .. })).await;
+
+    for s in [&mut owner, &mut l, &mut b] {
+        s.send(&ClientMsg::JoinVoice { channel_id: voz }).await.unwrap();
+    }
+    owner.send(&ClientMsg::StartShare).await.unwrap();
+    expect(&mut l, |m| matches!(m, ServerMsg::VoiceStates(v) if v.iter().any(|x| x.user_id == owner_id && x.sharing)))
+        .await;
+
+    // Lucas assiste: o dono recebe o pedido de quadro completo
+    l.send(&ClientMsg::WatchShare { user_id: Some(owner_id) }).await.unwrap();
+    expect(&mut owner, |m| matches!(m, ServerMsg::KeyframeNeeded)).await;
+
+    // Quadro parcial antes do completo não chega (não daria para decodificar)
+    owner.send_video(&video_packet::client(false, b"parcial")).await.unwrap();
+    owner.send_video(&video_packet::client(true, b"completo")).await.unwrap();
+    let d = tokio::time::timeout(Duration::from_secs(3), l.read_video()).await.unwrap().unwrap();
+    assert_eq!(video_packet::parse_relayed(&d), Some((owner_id, true, &b"completo"[..])));
+    owner.send_video(&video_packet::client(false, b"depois")).await.unwrap();
+    let d = tokio::time::timeout(Duration::from_secs(3), l.read_video()).await.unwrap().unwrap();
+    assert_eq!(video_packet::parse_relayed(&d), Some((owner_id, false, &b"depois"[..])));
+
+    // A Bia está na call mas não assiste: não recebe nada
+    assert!(tokio::time::timeout(Duration::from_millis(300), b.read_video()).await.is_err());
+
+    // Parou de compartilhar: nada mais passa, e não dá para assistir
+    owner.send(&ClientMsg::StopShare).await.unwrap();
+    expect(&mut l, |m| matches!(m, ServerMsg::VoiceStates(v) if v.iter().all(|x| !x.sharing))).await;
+    owner.send_video(&video_packet::client(true, b"tarde")).await.unwrap();
+    assert!(tokio::time::timeout(Duration::from_millis(300), l.read_video()).await.is_err());
+    b.send(&ClientMsg::WatchShare { user_id: Some(owner_id) }).await.unwrap();
+    expect(&mut b, |m| matches!(m, ServerMsg::Error { code: ErrorCode::NotFound, .. })).await;
+
+    t.running.shutdown().await;
+}

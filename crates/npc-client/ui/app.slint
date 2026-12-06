@@ -1,11 +1,12 @@
 import { Theme } from "theme.slint";
 import { AppState } from "state.slint";
-import { Avatar, IconButton, Button, Field, Icon, Segmented } from "components.slint";
+import { Avatar, IconButton, Button, Field, Icon, Segmented, Switch } from "components.slint";
 import { Sidebar } from "sidebar.slint";
 import { ChatView, HomeView } from "chat.slint";
 import { RightPanel, MiniCall } from "right-panel.slint";
 import { ProfilePage } from "profile.slint";
 import { SettingsPage } from "settings.slint";
+import { ScreenView } from "screen.slint";
 import { LoginPage } from "login.slint";
 
 export { AppState, Theme }
@@ -256,6 +257,62 @@ component Dialog inherits Rectangle {
                 }
             }
 
+            if AppState.dialog == "mic-test": VerticalLayout {
+                spacing: 12px;
+                Text { text: "Teste de microfone"; font-size: Theme.font-large; font-weight: 700; color: Theme.text; }
+                Text {
+                    text: AppState.mic-error != "" ? AppState.mic-error : "Fale alguma coisa: a barra mostra o que os outros receberiam. Fica verde quando você seria transmitido.";
+                    color: AppState.mic-error != "" ? Theme.danger : Theme.text-muted;
+                    wrap: word-wrap;
+                    height: self.preferred-height;
+                }
+                // Nível do microfone
+                Rectangle {
+                    height: 14px;
+                    border-radius: 7px;
+                    background: Theme.elevated;
+                    Rectangle {
+                        x: 0;
+                        width: parent.width * clamp(AppState.mic-level, 0, 1);
+                        height: parent.height;
+                        border-radius: 7px;
+                        background: AppState.mic-speaking ? Theme.success : Theme.text-faint;
+                        animate width { duration: 60ms; }
+                    }
+                }
+                HorizontalLayout {
+                    spacing: 12px;
+                    VerticalLayout {
+                        alignment: center;
+                        horizontal-stretch: 1;
+                        Text { text: "Filtro de ruído"; color: Theme.text; font-weight: 600; }
+                        Text {
+                            text: "Tira ventilador, teclado e chiado de fundo. Ligue e desligue para comparar a barra.";
+                            color: Theme.text-faint;
+                            font-size: Theme.font-small;
+                            wrap: word-wrap;
+                            height: self.preferred-height;
+                        }
+                    }
+                    Switch {
+                        y: (parent.height - self.height) / 2;
+                        checked: AppState.noise-suppression;
+                        toggled(v) => { AppState.set-noise-filter(v); }
+                    }
+                }
+                Text {
+                    text: "Microfone: " + (AppState.mic-name != "" ? AppState.mic-name : "padrão do sistema") + "\nSaída: " + (AppState.speaker-name != "" ? AppState.speaker-name : "padrão do sistema");
+                    color: Theme.text-faint;
+                    font-size: Theme.font-small;
+                    wrap: word-wrap;
+                    height: self.preferred-height;
+                }
+                HorizontalLayout {
+                    alignment: end;
+                    Button { text: "Fechar"; clicked => { AppState.close-mic-test(); } }
+                }
+            }
+
             if AppState.dialog == "leave-server": VerticalLayout {
                 spacing: 12px;
                 Text { text: "Sair de " + AppState.servers[AppState.current-server].name + "?"; font-size: Theme.font-large; font-weight: 700; color: Theme.text; wrap: word-wrap; height: self.preferred-height; }
@@ -365,7 +422,8 @@ export component AppWindow inherits Window {
             if AppState.page == "profile": ProfilePage { horizontal-stretch: 1; }
             if AppState.page == "settings" && AppState.current-server >= 0: SettingsPage { horizontal-stretch: 1; }
             if AppState.page != "profile" && AppState.page != "settings" && AppState.current-server < 0: HomeView { horizontal-stretch: 1; }
-            if AppState.page != "profile" && AppState.page != "settings" && AppState.current-server >= 0: ChatView { horizontal-stretch: 1; }
+            if AppState.page != "profile" && AppState.page != "settings" && AppState.current-server >= 0 && !(AppState.watching >= 0 && AppState.voice-server == AppState.current-server): ChatView { horizontal-stretch: 1; }
+            if AppState.page != "profile" && AppState.page != "settings" && AppState.current-server >= 0 && AppState.watching >= 0 && AppState.voice-server == AppState.current-server: ScreenView { horizontal-stretch: 1; }
             if AppState.page != "profile" && AppState.page != "settings" && AppState.current-server >= 0: RightPanel {
                 // Só a call fica larga (3 pessoas por linha); membros e opções mantêm 340px
                 width: AppState.voice-channel >= 0 && AppState.voice-server == AppState.current-server && !AppState.call-minimized

@@ -1,0 +1,173 @@
+//! Compartilhar a tela e assistir a dos outros (só dentro de uma call).
+
+use std::cell::RefCell;
+use std::rc::Rc;
+use std::time::Duration;
+
+use npc_client::screen::{ShareState, Sharer, Viewer};
+use npc_common::protocol::ClientMsg;
+use slint::{ComponentHandle, SharedString, Timer, TimerMode};
+
+use crate::{AppState, AppWindow, Ctx};
+
+/// Para de compartilhar (e avisa o host, se já tinha avisado).
+pub fn stop_share(c: &mut Ctx, app: &AppState) {
+    if c.sharer.take().is_some()
+        && c.share_announced
+        && let Some(s) = c.voice_server_index(app).and_then(|i| c.data.servers.get_mut(i))
+    {
+        s.send(ClientMsg::StopShare);
+    }
+    c.share_announced = false;
+    app.set_sharing(false);
+}
+
+/// Para de assistir.
+pub fn stop_watching(c: &mut Ctx, app: &AppState) {
+    if c.viewer.take().is_some()
+        && let Some(s) = c.voice_server_index(app).and_then(|i| c.data.servers.get_mut(i))
+    {
+        s.send(ClientMsg::WatchShare { user_id: None });
+        if let Some(l) = &s.voice_link {
+            *l.video_sink.lock().unwrap() = None;
+        }
+    }
+    app.set_watching(-1);
+    app.set_share_has_frame(false);
+}
+
+/// Depois de uma mudança na call: quem eu assisto ainda está compartilhando?
+pub fn check_watching(c: &mut Ctx, app: &AppState) {
+    let Some(author) = c.viewer.as_ref().map(|v| v.author) else { return };
+    let vc = app.get_voice_channel() as i64;
+    let still = c
+        .voice_server_index(app)
+        .and_then(|i| c.data.servers.get(i))
+        .is_some_and(|s| s.voice.iter().any(|m| m.user_id == author && m.channel_id == vc && m.sharing));
+    if !still {
+        let name = app.get_watching_name();
+        stop_watching(c, app);
+        app.set_toast(format!("{name} parou de compartilhar a tela").into());
+    }
+}
+
+pub fn install(ui: &AppWindow, ctx: &Rc<RefCell<Ctx>>) {
+    let app = ui.global::<AppState>();
+    let share_timer = Rc::new(Timer::default());
+    let frame_timer = Rc::new(Timer::default());
+
+    app.on_toggle_share({
+        let (ui, ctx, timer) = (ui.as_weak(), ctx.clone(), share_timer.clone());
+        move || {
+            let ui = ui.unwrap();
+            let app = ui.global::<AppState>();
+            let mut c = ctx.borrow_mut();
+            if c.demo {
+                app.set_sharing(!app.get_sharing());
+                return;
+            }
+            if c.sharer.is_some() {
+                stop_share(&mut c, &app);
+                app.set_toast("Você parou de compartilhar a tela".into());
+                return;
+            }
+            let Some(link) = c.voice_server_index(&app).and_then(|i| c.data.servers[i].voice_link.clone()) else {
+                app.set_toast("Entre numa call para compartilhar a tela".into());
+                return;
+            };
+            // Abre a escolha de tela do sistema; o host só fica sabendo quando a imagem começar
+            c.sharer = Some(Sharer::start(link.video_out.clone(), link.need_key.clone()));
+            c.share_announced = false;
+            app.set_sharing(true);
+            drop(c);
+
+            let (ui, ctx) = (ui.as_weak(), ctx.clone());
+            timer.start(TimerMode::Repeated, Duration::from_millis(300), move || {
+                let Some(ui) = ui.upgrade() else { return };
+                let app = ui.global::<AppState>();
+                let Ok(mut c) = ctx.try_borrow_mut() else { return };
+                let Some(state) = c.sharer.as_ref().map(|s| s.state()) else { return };
+                match state {
+                    ShareState::Choosing => {}
+                    ShareState::Live if !c.share_announced => {
+                        if let Some(s) = c.voice_server_index(&app).and_then(|i| c.data.servers.get_mut(i)) {
+                            s.send(ClientMsg::StartShare);
+                        }
+                        c.share_announced = true;
+                        app.set_toast("Compartilhando a sua tela".into());
+                    }
+                    ShareState::Live => {}
+                    ShareState::Ended(why) => {
+                        stop_share(&mut c, &app);
+                        if let Some(why) = why {
+                            app.set_toast(format!("Compartilhamento de tela: {why}").into());
+                        }
+                    }
+                }
+            });
+        }
+    });
+
+    app.on_watch_share({
+        let (ui, ctx, timer) = (ui.as_weak(), ctx.clone(), frame_timer.clone());
+        move |id| {
+            let ui = ui.unwrap();
+            let app = ui.global::<AppState>();
+            let mut c = ctx.borrow_mut();
+            stop_watching(&mut c, &app);
+            let Some(idx) = c.voice_server_index(&app) else { return };
+            let name = c.data.servers[idx].member(id as i64).map(|u| u.display_name.clone()).unwrap_or_default();
+            app.set_watching_name(name.into());
+            app.set_share_info(SharedString::new());
+            app.set_watching(id);
+            app.set_call_minimized(true); // a tela ocupa o lugar do chat; a call fica no cantinho
+            if c.demo {
+                return;
+            }
+            let viewer = match Viewer::new(id as i64) {
+                Ok(v) => v,
+                Err(e) => {
+                    app.set_toast(format!("Não consegui abrir o vídeo: {e:#}").into());
+                    app.set_watching(-1);
+                    return;
+                }
+            };
+            let s = &mut c.data.servers[idx];
+            if let Some(l) = &s.voice_link {
+                *l.video_sink.lock().unwrap() = Some(viewer.incoming());
+            }
+            s.send(ClientMsg::WatchShare { user_id: Some(id as i64) });
+            c.viewer = Some(viewer);
+            drop(c);
+
+            // Mostra o quadro mais novo (até ~30 por segundo)
+            let (ui, ctx) = (ui.as_weak(), ctx.clone());
+            timer.start(TimerMode::Repeated, Duration::from_millis(33), move || {
+                let Some(ui) = ui.upgrade() else { return };
+                let Ok(c) = ctx.try_borrow() else { return };
+                let Some(v) = &c.viewer else { return };
+                let mut p = v.picture.lock().unwrap();
+                if !p.fresh || p.rgba.len() < (p.w * p.h * 4) as usize {
+                    return;
+                }
+                p.fresh = false;
+                let buf = slint::SharedPixelBuffer::<slint::Rgba8Pixel>::clone_from_slice(&p.rgba, p.w, p.h);
+                let app = ui.global::<AppState>();
+                app.set_share_frame(slint::Image::from_rgba8(buf));
+                app.set_share_has_frame(true);
+                app.set_share_info(format!("{}×{}", p.w, p.h).into());
+            });
+        }
+    });
+
+    app.on_stop_watching({
+        let (ui, ctx, timer) = (ui.as_weak(), ctx.clone(), frame_timer.clone());
+        move || {
+            timer.stop();
+            let ui = ui.unwrap();
+            let app = ui.global::<AppState>();
+            stop_watching(&mut ctx.borrow_mut(), &app);
+            app.set_call_minimized(false);
+        }
+    });
+}

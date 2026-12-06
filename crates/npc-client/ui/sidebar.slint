@@ -1,6 +1,6 @@
 import { Theme } from "theme.slint";
 import { AppState } from "state.slint";
-import { Avatar, NavItem, SectionTitle, Icon } from "components.slint";
+import { Avatar, NavItem, SectionTitle, Icon, IconButton } from "components.slint";
 
 // Lista de servidores (layout 1)
 component ServerList inherits VerticalLayout {
@@ -217,13 +217,32 @@ export component Sidebar inherits Rectangle {
             font-size: 15px;
             clicked => { AppState.go-home(); }
         }
-        NavItem {
-            label: "Sair";
-            icon: @image-url("icons/log-out.svg");
-            has-icon: true;
-            danger: true;
-            font-size: 15px;
-            clicked => { AppState.quit(); }
+        // Microfone e fone (valem também para a próxima call) e teste de microfone
+        HorizontalLayout {
+            padding-top: 6px;
+            padding-left: 6px;
+            spacing: 10px;
+            alignment: start;
+            IconButton {
+                size: 40px;
+                icon: AppState.muted || AppState.force-muted ? @image-url("icons/mic-off.svg") : @image-url("icons/mic.svg");
+                toggled: AppState.muted || AppState.force-muted;
+                tooltip: AppState.muted ? "Ativar microfone" : "Mutar microfone";
+                clicked => { AppState.toggle-mute(); }
+            }
+            IconButton {
+                size: 40px;
+                icon: AppState.deafened ? @image-url("icons/headphones-off.svg") : @image-url("icons/headphones.svg");
+                toggled: AppState.deafened;
+                tooltip: AppState.deafened ? "Voltar a ouvir" : "Ensurdecer";
+                clicked => { AppState.toggle-deafen(); }
+            }
+            IconButton {
+                size: 40px;
+                icon: @image-url("icons/audio-lines.svg");
+                tooltip: "Testar microfone";
+                clicked => { AppState.open-mic-test(); }
+            }
         }
     }
 }

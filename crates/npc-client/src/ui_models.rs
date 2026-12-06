@@ -205,6 +205,7 @@ pub fn voice_participants(
                 speaking: if mine { me_speaking } else { speaking.contains(&v.user_id) },
                 muted: v.muted,
                 me: mine,
+                sharing: v.sharing,
             }
         })
         .collect();
