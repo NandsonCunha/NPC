@@ -656,6 +656,10 @@ fn main() -> Result<(), slint::PlatformError> {
             let mut c = ctx.borrow_mut();
             let Some(idx) = current(&ui, &mut c) else { return };
             ui.global::<AppState>().set_editing_id(-1);
+            // Assistindo uma tela: o chat aparece e a tela vai para a janelinha
+            if ui.global::<AppState>().get_watching() >= 0 {
+                ui.global::<AppState>().set_screen_minimized(true);
+            }
             let s = &mut c.data.servers[idx];
             s.current_channel = Some(ch as i64);
             s.mark_read(ch as i64);
@@ -1485,6 +1489,8 @@ fn main() -> Result<(), slint::PlatformError> {
                     }
                 }
                 "muted" => app.invoke_toggle_mute(),
+                "chat" => app.invoke_open_channel(app.get_current_channel()),
+                "share" => app.invoke_toggle_share(),
                 "voice" => {
                     let voice =
                         ctx.borrow().data.servers.first().and_then(|s| {

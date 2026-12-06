@@ -91,7 +91,8 @@ component Tile inherits Rectangle {
         height: 32px;
         border-radius: 16px;
         background: watch-ta.has-hover ? Theme.accent : Theme.accent.with-alpha(0.85);
-        visible: hover.has-hover || AppState.watching == p.id;
+        // O mouse em cima do próprio botão também conta (senão ele some e volta, piscando)
+        visible: hover.has-hover || watch-ta.has-hover || AppState.watching == p.id;
         watch-ta := TouchArea {
             mouse-cursor: pointer;
             clicked => {
@@ -517,7 +518,7 @@ component MembersPanel inherits VerticalLayout {
         }
     }
     // Espaço para a janelinha da call minimizada não cobrir as opções
-    if AppState.voice-channel >= 0: Rectangle { height: 162px; }
+    if AppState.voice-channel >= 0: Rectangle { height: 162px + (AppState.watching >= 0 && AppState.screen-minimized ? 223px : 0px); }
 }
 
 export component RightPanel inherits Rectangle {

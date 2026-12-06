@@ -78,6 +78,55 @@ impl Default for Vad {
     }
 }
 
+/// Ajuste automático de volume do microfone (como o do Discord): quem fala baixo
+/// sobe, quem fala alto desce, e nada estoura. Só aprende com quadros de fala.
+pub struct Agc {
+    gain: f32,
+}
+
+impl Agc {
+    /// Nível de fala desejado (RMS ≈ -18 dBFS).
+    pub const TARGET: f32 = 0.125;
+    pub const MAX_GAIN: f32 = 8.0;
+    pub const MIN_GAIN: f32 = 0.5;
+
+    pub fn new() -> Self {
+        Self { gain: 1.0 }
+    }
+
+    pub fn gain(&self) -> f32 {
+        self.gain
+    }
+
+    pub fn process(&mut self, frame: &mut [f32], speech: bool) {
+        if speech {
+            let level = rms(frame);
+            if level > 1e-4 {
+                let want = (Self::TARGET / level).clamp(Self::MIN_GAIN, Self::MAX_GAIN);
+                // Desce rápido (evita estourar) e sobe devagar (não "bombeia" o ruído)
+                let speed = if want < self.gain { 0.3 } else { 0.06 };
+                self.gain += (want - self.gain) * speed;
+            }
+        }
+        for s in frame.iter_mut() {
+            *s = soft_clip(*s * self.gain);
+        }
+    }
+}
+
+impl Default for Agc {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+/// Limita sem estalar: linear até 0,8 e depois encosta suavemente em 1,0.
+pub fn soft_clip(x: f32) -> f32 {
+    const KNEE: f32 = 0.8;
+    let a = x.abs();
+    if a <= KNEE { x } else { x.signum() * (KNEE + (1.0 - KNEE) * ((a - KNEE) / (1.0 - KNEE)).tanh()) }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -111,5 +160,35 @@ mod tests {
             assert!(v.active(0.0), "ainda segurando");
         }
         assert!(!v.active(0.0));
+    }
+
+    fn seno(amp: f32) -> Vec<f32> {
+        (0..FRAME).map(|i| amp * (i as f32 * 0.05).sin()).collect()
+    }
+
+    #[test]
+    fn agc_sobe_quem_fala_baixo_e_segura_quem_grita() {
+        let mut agc = Agc::new();
+        let mut out = vec![];
+        for _ in 0..100 {
+            out = seno(0.02); // microfone baixo (~-37 dBFS)
+            agc.process(&mut out, true);
+        }
+        let level = rms(&out);
+        assert!(level > 0.08, "subiu para {level}");
+        // Gritou de repente: não estoura
+        let mut loud = seno(0.95);
+        agc.process(&mut loud, true);
+        assert!(loud.iter().all(|s| s.abs() <= 1.0));
+        for _ in 0..20 {
+            loud = seno(0.95);
+            agc.process(&mut loud, true);
+        }
+        assert!(agc.gain() < 1.0, "desceu para {}", agc.gain());
+        // Silêncio não ensina nada (o ganho não dispara no ruído)
+        let g = agc.gain();
+        let mut quiet = seno(0.001);
+        agc.process(&mut quiet, false);
+        assert_eq!(agc.gain(), g);
     }
 }

@@ -59,14 +59,15 @@ jobs:
         run: cargo test --workspace
 
   linux:
-    # Ubuntu mais antigo = glibc mais antiga = roda em quase qualquer Linux atual
-    runs-on: ubuntu-22.04
+    # O 22.04 tem PipeWire 0.3.48, antigo demais para a captura de tela (xcap/libspa).
+    # O 24.04 (glibc 2.39) roda nas distribuições de 2024 em diante.
+    runs-on: ubuntu-24.04
     timeout-minutes: 60
     steps:
       - uses: actions/checkout@v4
 
       - name: Bibliotecas do sistema
-        run: sudo apt-get update && sudo apt-get install -y libfontconfig1-dev libfreetype-dev libasound2-dev libxkbcommon-dev cmake pkg-config libpipewire-0.3-dev libspa-0.2-dev clang libclang-dev libgbm-dev libxcb1-dev libxcb-randr0-dev libxcb-shm0-dev libdbus-1-dev
+        run: sudo apt-get update && sudo apt-get install -y libfontconfig1-dev libfreetype-dev libasound2-dev libxkbcommon-dev cmake pkg-config libpipewire-0.3-dev libspa-0.2-dev clang libclang-dev libgbm-dev libxcb1-dev libxcb-randr0-dev libxcb-shm0-dev libdbus-1-dev libwayland-dev libegl-dev
 
       - uses: dtolnay/rust-toolchain@stable
 
@@ -86,8 +87,8 @@ jobs:
           NPC - Node Private Chat (Linux)
 
           Abra com:  ./npc
-          Precisa de: fontconfig, freetype e ALSA (ou PipeWire/PulseAudio com a camada ALSA),
-          que já vêm em praticamente toda distribuição com desktop.
+          Precisa de: fontconfig, freetype, ALSA e PipeWire (para compartilhar a tela),
+          que já vêm nas distribuições com desktop de 2024 em diante.
           Seus dados ficam em ~/.local/share/npc
 
           npc-host é o servidor pelo terminal (opcional; o app já cria servidores).

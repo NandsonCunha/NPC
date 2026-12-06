@@ -6,11 +6,11 @@ import { ChatView, HomeView } from "chat.slint";
 import { RightPanel, MiniCall } from "right-panel.slint";
 import { ProfilePage } from "profile.slint";
 import { SettingsPage } from "settings.slint";
-import { ScreenView } from "screen.slint";
+import { ScreenView, MiniScreen } from "screen.slint";
 import { LoginPage } from "login.slint";
 
 export { AppState, Theme }
-export { ServerItem, ChannelItem, MessageItem, MemberItem, VoiceParticipant, BanItem, RoleItem, InviteItem } from "components.slint";
+export { ServerItem, ChannelItem, MessageItem, MemberItem, VoiceParticipant, BanItem, RoleItem, InviteItem, ShareSource } from "components.slint";
 
 component TopBar inherits Rectangle {
     background: Theme.topbar;
@@ -60,7 +60,7 @@ component Dialog inherits Rectangle {
 
     // Largura fixa primeiro; a altura vem do conteúdo (assim os textos que quebram linha medem certo)
     card := Rectangle {
-        width: min(440px, root.width - 40px);
+        width: min(AppState.dialog == "share-picker" ? 620px : 440px, root.width - 40px);
         height: min(content.preferred-height, root.height - 40px);
         x: (root.width - self.width) / 2;
         y: (root.height - self.height) / 2;
@@ -257,6 +257,68 @@ component Dialog inherits Rectangle {
                 }
             }
 
+            if AppState.dialog == "share-picker": VerticalLayout {
+                spacing: 12px;
+                Text { text: "O que você quer compartilhar?"; font-size: Theme.font-large; font-weight: 700; color: Theme.text; }
+                if AppState.share-sources-loading: Text { text: "Procurando telas e janelas..."; color: Theme.text-muted; }
+                if !AppState.share-sources-loading && AppState.share-sources.length == 0: Text {
+                    text: "Nenhuma tela ou janela encontrada.";
+                    color: Theme.text-muted;
+                }
+                Flickable {
+                    height: min(self.viewport-height, 420px);
+                    viewport-height: picks.preferred-height;
+                    picks := VerticalLayout {
+                        spacing: 6px;
+                        for s[i] in AppState.share-sources: Rectangle {
+                            height: 84px;
+                            border-radius: 10px;
+                            background: pick-ta.has-hover ? Theme.hover : Theme.elevated;
+                            pick-ta := TouchArea {
+                                mouse-cursor: pointer;
+                                clicked => { AppState.pick-share-source(i); }
+                            }
+                            HorizontalLayout {
+                                padding: 8px;
+                                spacing: 12px;
+                                Rectangle {
+                                    width: 120px;
+                                    border-radius: 6px;
+                                    background: #000000;
+                                    clip: true;
+                                    if s.has-thumb: Image {
+                                        width: parent.width;
+                                        height: parent.height;
+                                        source: s.thumb;
+                                        image-fit: contain;
+                                    }
+                                    if !s.has-thumb: Icon {
+                                        source: @image-url("icons/monitor.svg");
+                                        width: 28px;
+                                        height: 28px;
+                                        tint: Theme.text-faint;
+                                    }
+                                }
+                                VerticalLayout {
+                                    alignment: center;
+                                    horizontal-stretch: 1;
+                                    Text { text: s.name; color: Theme.text; font-weight: 600; overflow: elide; }
+                                    Text {
+                                        text: s.window ? "Janela" : "Tela";
+                                        color: Theme.text-faint;
+                                        font-size: Theme.font-small;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                HorizontalLayout {
+                    alignment: end;
+                    Button { text: "Cancelar"; clicked => { AppState.dialog = ""; } }
+                }
+            }
+
             if AppState.dialog == "mic-test": VerticalLayout {
                 spacing: 12px;
                 Text { text: "Teste de microfone"; font-size: Theme.font-large; font-weight: 700; color: Theme.text; }
@@ -422,8 +484,8 @@ export component AppWindow inherits Window {
             if AppState.page == "profile": ProfilePage { horizontal-stretch: 1; }
             if AppState.page == "settings" && AppState.current-server >= 0: SettingsPage { horizontal-stretch: 1; }
             if AppState.page != "profile" && AppState.page != "settings" && AppState.current-server < 0: HomeView { horizontal-stretch: 1; }
-            if AppState.page != "profile" && AppState.page != "settings" && AppState.current-server >= 0 && !(AppState.watching >= 0 && AppState.voice-server == AppState.current-server): ChatView { horizontal-stretch: 1; }
-            if AppState.page != "profile" && AppState.page != "settings" && AppState.current-server >= 0 && AppState.watching >= 0 && AppState.voice-server == AppState.current-server: ScreenView { horizontal-stretch: 1; }
+            if AppState.page != "profile" && AppState.page != "settings" && AppState.current-server >= 0 && !(AppState.watching >= 0 && !AppState.screen-minimized && AppState.voice-server == AppState.current-server): ChatView { horizontal-stretch: 1; }
+            if AppState.page != "profile" && AppState.page != "settings" && AppState.current-server >= 0 && AppState.watching >= 0 && !AppState.screen-minimized && AppState.voice-server == AppState.current-server: ScreenView { horizontal-stretch: 1; }
             if AppState.page != "profile" && AppState.page != "settings" && AppState.current-server >= 0: RightPanel {
                 // Só a call fica larga (3 pessoas por linha); membros e opções mantêm 340px
                 width: AppState.voice-channel >= 0 && AppState.voice-server == AppState.current-server && !AppState.call-minimized
@@ -441,6 +503,15 @@ export component AppWindow inherits Window {
         width: 308px;
         x: root.width - self.width - 16px;
         y: root.height - self.height - 16px;
+    }
+    // Tela que estou assistindo, em janelinha (em cima da call minimizada)
+    property <bool> mini-call-shown: AppState.logged-in && AppState.voice-channel >= 0
+        && !(AppState.page == "server" && AppState.current-server == AppState.voice-server && !AppState.call-minimized);
+    if AppState.logged-in && AppState.watching >= 0
+        && (AppState.screen-minimized || AppState.page != "server" || AppState.current-server != AppState.voice-server): MiniScreen {
+        width: 308px;
+        x: root.width - self.width - 16px;
+        y: root.height - self.height - 16px - (mini-call-shown ? 150px + 10px : 0px);
     }
 
         if AppState.toast != "": Rectangle {

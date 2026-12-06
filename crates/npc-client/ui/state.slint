@@ -1,4 +1,4 @@
-import { ServerItem, ChannelItem, MessageItem, MemberItem, VoiceParticipant, BanItem, RoleItem, InviteItem } from "components.slint";
+import { ServerItem, ChannelItem, MessageItem, MemberItem, VoiceParticipant, BanItem, RoleItem, InviteItem, ShareSource } from "components.slint";
 
 // Estado compartilhado entre a interface e o Rust.
 export global AppState {
@@ -78,6 +78,9 @@ export global AppState {
     in-out property <bool> sharing: false;           // estou compartilhando a minha tela
     // Assistindo a tela de alguém (id na call; -1 = nada)
     in-out property <int> watching: -1;
+    in-out property <bool> screen-minimized: false;
+    in property <[ShareSource]> share-sources;      // janela de escolha do que compartilhar
+    in property <bool> share-sources-loading: false;  // assistindo, mas numa janelinha (o chat aparece)
     in property <string> watching-name;
     in property <image> share-frame;
     in property <bool> share-has-frame: false;
@@ -117,6 +120,7 @@ export global AppState {
     callback toggle-deafen();
     callback toggle-share();
     callback watch-share(int);
+    callback pick-share-source(int);
     callback stop-watching();
     callback set-noise-filter(bool);
     callback open-mic-test();

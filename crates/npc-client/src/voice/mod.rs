@@ -21,7 +21,7 @@ use cpal::{SampleFormat, Stream};
 use npc_common::protocol::voice_packet;
 use tokio::sync::mpsc::UnboundedSender;
 
-use dsp::{FRAME, RATE, Resampler, Vad, rms};
+use dsp::{Agc, FRAME, RATE, Resampler, Vad, rms, soft_clip};
 use jitter::PeerStream;
 
 /// ~32 kbps: voz clara gastando pouco (≈ 4 KB/s por pessoa falando).
@@ -55,8 +55,8 @@ impl Shared {
                 out.iter_mut().zip(tmp.iter()).for_each(|(o, t)| *o += t * v);
             }
         }
-        // Evita estourar quando várias pessoas falam juntas
-        out.iter_mut().for_each(|s| *s = s.clamp(-1.0, 1.0));
+        // Evita estourar quando várias pessoas falam juntas (ou com volume alto)
+        out.iter_mut().for_each(|s| *s = soft_clip(*s));
     }
 }
 
@@ -220,6 +220,7 @@ fn build_input(host: &cpal::Host, shared: Arc<Shared>, send: UnboundedSender<Vec
     let mut mono = Vec::with_capacity(4096);
     let mut pending: Vec<f32> = Vec::with_capacity(4096);
     let mut vad = Vad::new();
+    let mut agc = Agc::new();
     let mut denoise = nnnoiseless::DenoiseState::new();
     let mut clean = [0f32; FRAME];
     let mut seq: u16 = 0;
@@ -249,6 +250,7 @@ fn build_input(host: &cpal::Host, shared: Arc<Shared>, send: UnboundedSender<Vec
             if !talking {
                 continue; // silêncio ou mutado: não envia nada
             }
+            agc.process(&mut frame, true);
             if let Ok(n) = encoder.encode_float(&frame, &mut opus_buf) {
                 let _ = send.send(voice_packet::client(seq, &opus_buf[..n]));
                 seq = seq.wrapping_add(1);

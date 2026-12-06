@@ -10,7 +10,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, mpsc};
 use std::time::{Duration, Instant};
 
-use anyhow::{Context, Result, anyhow};
+use anyhow::{Result, anyhow};
 use npc_common::protocol::video_packet;
 use openh264::OpenH264API;
 use openh264::decoder::Decoder;
@@ -145,14 +145,16 @@ impl Sharer {
     /// Abre a escolha de tela do sistema (no Wayland, a janela do KDE/GNOME) e começa.
     /// `out` recebe pacotes prontos (`video_packet::client`); `need_key` vem da rede
     /// (fila cheia) e de quem começou a assistir.
-    pub fn start(out: tokio::sync::mpsc::Sender<Vec<u8>>, need_key: Arc<AtomicBool>) -> Self {
+    /// `source` = o que o usuário escolheu na janela do NPC (`None` = a janela do sistema decide,
+    /// como no Wayland).
+    pub fn start(out: tokio::sync::mpsc::Sender<Vec<u8>>, need_key: Arc<AtomicBool>, source: Option<Source>) -> Self {
         let stop = Arc::new(AtomicBool::new(false));
         let state = Arc::new(Mutex::new(ShareState::Choosing));
         let (stop2, key2, state2) = (stop.clone(), need_key.clone(), state.clone());
         std::thread::Builder::new()
             .name("npc-tela".into())
             .spawn(move || {
-                let end = match capture_loop(&out, &stop2, &key2, &state2) {
+                let end = match capture_loop(&out, &stop2, &key2, &state2, source) {
                     Ok(()) => None,
                     Err(e) => Some(format!("{e:#}")),
                 };
@@ -183,23 +185,11 @@ fn capture_loop(
     stop: &AtomicBool,
     need_key: &AtomicBool,
     state: &Mutex<ShareState>,
+    source: Option<Source>,
 ) -> Result<()> {
-    let monitors = xcap::Monitor::all().map_err(|e| anyhow!("{e}"))?;
-    let monitor = monitors
-        .iter()
-        .find(|m| m.is_primary().unwrap_or(false))
-        .or(monitors.first())
-        .ok_or_else(|| anyhow!("nenhuma tela encontrada"))?;
     // No Wayland isto abre a janela do sistema para escolher a tela ou a janela
-    #[cfg(target_os = "windows")]
-    let (recorder, frames) = monitor
-        .video_recorder_with_options(xcap::VideoRecorderOptions::default().fps(FPS))
-        .map_err(|e| anyhow!("{e}"))
-        .context("não consegui capturar a tela")?;
-    #[cfg(not(target_os = "windows"))]
-    let (recorder, frames) =
-        monitor.video_recorder().map_err(|e| anyhow!("{e}")).context("o compartilhamento foi cancelado")?;
-    recorder.start().map_err(|e| anyhow!("{e}"))?;
+    let capture = Capture::open(source)?;
+    let frames = &capture.frames;
     *state.lock().unwrap() = ShareState::Live;
 
     let mut enc = FrameEncoder::new()?;
@@ -236,8 +226,302 @@ fn capture_loop(
             }
         }
     };
-    let _ = recorder.stop();
+    drop(capture);
     result
+}
+
+/// O que compartilhar.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Source {
+    Monitor(u32),
+    Window(u32),
+}
+
+/// Uma opção na janela de escolha: nome e miniatura (RGBA).
+pub struct SourceInfo {
+    pub source: Source,
+    pub name: String,
+    pub thumb: Option<(u32, u32, Vec<u8>)>,
+}
+
+/// Wayland: quem escolhe é a janela do sistema (portal). Nos outros, o NPC mostra a dele.
+pub fn needs_picker() -> bool {
+    if cfg!(target_os = "windows") {
+        return true;
+    }
+    std::env::var_os("WAYLAND_DISPLAY").is_none()
+        && std::env::var("XDG_SESSION_TYPE").map(|t| t != "wayland").unwrap_or(true)
+}
+
+/// Lado maior das miniaturas.
+const THUMB: u32 = 320;
+
+fn thumb(img: xcap::image::RgbaImage) -> Option<(u32, u32, Vec<u8>)> {
+    let (w, h) = img.dimensions();
+    if w == 0 || h == 0 {
+        return None;
+    }
+    let s = (THUMB as f32 / w.max(h) as f32).min(1.0);
+    let (tw, th) = (((w as f32 * s) as u32).max(1), ((h as f32 * s) as u32).max(1));
+    let raw = img.into_raw();
+    let mut out = Vec::with_capacity((tw * th * 4) as usize);
+    for y in 0..th {
+        let row = ((y * h / th) * w) as usize;
+        for x in 0..tw {
+            let i = (row + (x * w / tw) as usize) * 4;
+            out.extend_from_slice(&raw[i..i + 4]);
+        }
+    }
+    Some((tw, th, out))
+}
+
+/// Telas e janelas abertas, com miniatura (demora um pouco: rodar fora da interface).
+pub fn list_sources() -> Vec<SourceInfo> {
+    let mut out = vec![];
+    if let Ok(monitors) = xcap::Monitor::all() {
+        let many = monitors.len() > 1;
+        for (i, m) in monitors.iter().enumerate() {
+            let Ok(id) = m.id() else { continue };
+            let name = match (many, m.is_primary().unwrap_or(false)) {
+                (false, _) => "Tela inteira".to_string(),
+                (true, true) => format!("Tela {} (principal)", i + 1),
+                (true, false) => format!("Tela {}", i + 1),
+            };
+            out.push(SourceInfo { source: Source::Monitor(id), name, thumb: m.capture_image().ok().and_then(thumb) });
+        }
+    }
+    if let Ok(windows) = xcap::Window::all() {
+        let me = std::process::id();
+        for w in windows {
+            let ok = !w.is_minimized().unwrap_or(true)
+                && w.pid().ok() != Some(me)
+                && w.width().unwrap_or(0) >= 120
+                && w.height().unwrap_or(0) >= 80;
+            let title = w.title().unwrap_or_default();
+            if !ok || title.trim().is_empty() {
+                continue;
+            }
+            let Ok(id) = w.id() else { continue };
+            let app = w.app_name().unwrap_or_default();
+            let name = if app.is_empty() || title.contains(&app) { title } else { format!("{title} · {app}") };
+            out.push(SourceInfo { source: Source::Window(id), name, thumb: w.capture_image().ok().and_then(thumb) });
+        }
+    }
+    out
+}
+
+/// Uma captura em andamento; para ao ser largada.
+struct Capture {
+    frames: mpsc::Receiver<xcap::Frame>,
+    stop: Option<Box<dyn FnOnce() + Send>>,
+}
+
+impl Drop for Capture {
+    fn drop(&mut self) {
+        if let Some(stop) = self.stop.take() {
+            stop();
+        }
+    }
+}
+
+impl Capture {
+    fn open(source: Option<Source>) -> Result<Self> {
+        match source {
+            Some(Source::Window(id)) => Self::window(id),
+            #[cfg(target_os = "windows")]
+            Some(Source::Monitor(id)) => Self::monitor_windows(Some(id)),
+            #[cfg(target_os = "windows")]
+            None => Self::monitor_windows(None),
+            #[cfg(not(target_os = "windows"))]
+            Some(Source::Monitor(id)) => Self::recorder(Some(id)),
+            // Wayland: a janela do sistema escolhe
+            #[cfg(not(target_os = "windows"))]
+            None => Self::recorder(None),
+        }
+    }
+
+    /// Janela: tira "fotos" dela no ritmo do vídeo (funciona mesmo com outra janela na frente).
+    fn window(id: u32) -> Result<Self> {
+        let find = move || -> Result<xcap::Window> {
+            xcap::Window::all()
+                .map_err(|e| anyhow!("{e}"))?
+                .into_iter()
+                .find(|w| w.id().ok() == Some(id))
+                .ok_or_else(|| anyhow!("a janela foi fechada"))
+        };
+        find()?; // confere já, para o erro aparecer na hora
+        let (tx, frames) = mpsc::sync_channel(2);
+        let stop = Arc::new(AtomicBool::new(false));
+        let stop2 = stop.clone();
+        std::thread::Builder::new().name("npc-janela".into()).spawn(move || {
+            let Ok(win) = find() else { return };
+            let interval = Duration::from_secs(1) / FPS;
+            while !stop2.load(Ordering::Relaxed) {
+                let t = Instant::now();
+                match win.capture_image() {
+                    Ok(img) => {
+                        let (w, h) = img.dimensions();
+                        if matches!(
+                            tx.try_send(xcap::Frame::new(w, h, img.into_raw())),
+                            Err(mpsc::TrySendError::Disconnected(_))
+                        ) {
+                            return;
+                        }
+                    }
+                    // Fechou a janela: acaba (quem lê vê o canal fechar)
+                    Err(_) if find().is_err() => return,
+                    Err(_) => {}
+                }
+                std::thread::sleep(interval.saturating_sub(t.elapsed()));
+            }
+        })?;
+        Ok(Self { frames, stop: Some(Box::new(move || stop.store(true, Ordering::Relaxed))) })
+    }
+
+    /// Linux (X11 ou Wayland pelo portal): o gravador da `xcap`.
+    #[cfg(not(target_os = "windows"))]
+    fn recorder(id: Option<u32>) -> Result<Self> {
+        use anyhow::Context as _;
+        let monitors = xcap::Monitor::all().map_err(|e| anyhow!("{e}"))?;
+        let monitor = match id {
+            Some(id) => {
+                monitors.iter().find(|m| m.id().ok() == Some(id)).ok_or_else(|| anyhow!("tela não encontrada"))?
+            }
+            None => primary(&monitors)?,
+        };
+        // No Wayland isto abre a janela do sistema
+        let (recorder, frames) =
+            monitor.video_recorder().map_err(|e| anyhow!("{e}")).context("o compartilhamento foi cancelado")?;
+        recorder.start().map_err(|e| anyhow!("{e}"))?;
+        Ok(Self {
+            frames,
+            stop: Some(Box::new(move || {
+                let _ = recorder.stop();
+            })),
+        })
+    }
+
+    #[cfg(target_os = "windows")]
+    fn monitor_windows(id: Option<u32>) -> Result<Self> {
+        let (out, frames) = mpsc::sync_channel(2);
+        let (reply, answer) = mpsc::channel();
+        win::service()
+            .lock()
+            .unwrap()
+            .send(win::Cmd::Start { monitor: id, out, reply })
+            .map_err(|_| anyhow!("captura parada"))?;
+        answer
+            .recv_timeout(Duration::from_secs(10))
+            .map_err(|_| anyhow!("a captura da tela não respondeu"))?
+            .map_err(|e| anyhow!("{e}"))?;
+        Ok(Self {
+            frames,
+            stop: Some(Box::new(|| {
+                let _ = win::service().lock().unwrap().send(win::Cmd::Stop);
+            })),
+        })
+    }
+}
+
+fn primary(monitors: &[xcap::Monitor]) -> Result<&xcap::Monitor> {
+    monitors
+        .iter()
+        .find(|m| m.is_primary().unwrap_or(false))
+        .or(monitors.first())
+        .ok_or_else(|| anyhow!("nenhuma tela encontrada"))
+}
+
+/// No Windows a captura da `xcap` nunca solta a tela (a thread dela só pausa), e o
+/// Windows não deixa capturar a mesma tela duas vezes. Então uma thread só, que vive
+/// o app inteiro, guarda uma captura por tela e só liga e desliga.
+#[cfg(target_os = "windows")]
+mod win {
+    use super::*;
+    use std::collections::HashMap;
+    use std::sync::OnceLock;
+
+    pub enum Cmd {
+        Start { monitor: Option<u32>, out: mpsc::SyncSender<xcap::Frame>, reply: mpsc::Sender<Result<(), String>> },
+        Stop,
+    }
+
+    pub fn service() -> &'static Mutex<mpsc::Sender<Cmd>> {
+        static S: OnceLock<Mutex<mpsc::Sender<Cmd>>> = OnceLock::new();
+        S.get_or_init(|| {
+            let (tx, rx) = mpsc::channel();
+            std::thread::Builder::new().name("npc-captura".into()).spawn(move || run(rx)).expect("thread");
+            Mutex::new(tx)
+        })
+    }
+
+    type Rec = (xcap::VideoRecorder, mpsc::Receiver<xcap::Frame>);
+
+    fn open(monitor: Option<u32>) -> Result<(u32, Rec), String> {
+        let ms = xcap::Monitor::all().map_err(|e| e.to_string())?;
+        let m = match monitor {
+            Some(id) => ms.iter().find(|m| m.id().ok() == Some(id)).ok_or("tela não encontrada")?,
+            None => primary(&ms).map_err(|e| e.to_string())?,
+        };
+        let id = m.id().map_err(|e| e.to_string())?;
+        let rec = m
+            .video_recorder_with_options(xcap::VideoRecorderOptions::default().fps(FPS))
+            .map_err(|e| format!("não consegui capturar a tela: {e}"))?;
+        Ok((id, rec))
+    }
+
+    fn run(cmds: mpsc::Receiver<Cmd>) {
+        let mut recs: HashMap<u32, Rec> = HashMap::new();
+        while let Ok(cmd) = cmds.recv() {
+            let Cmd::Start { monitor, out, reply } = cmd else { continue };
+            // Reaproveita a captura desta tela, se já existir
+            let id = match monitor.filter(|id| recs.contains_key(id)) {
+                Some(id) => id,
+                None => match open(monitor) {
+                    Ok((id, rec)) => {
+                        recs.entry(id).or_insert(rec);
+                        id
+                    }
+                    Err(e) => {
+                        let _ = reply.send(Err(e));
+                        continue;
+                    }
+                },
+            };
+            let (recorder, frames) = &recs[&id];
+            if let Err(e) = recorder.start() {
+                let _ = reply.send(Err(e.to_string()));
+                continue;
+            }
+            let _ = reply.send(Ok(()));
+            // Repassa quadros até mandarem parar (ou quem recebe sumir)
+            let mut dead = false;
+            loop {
+                match cmds.try_recv() {
+                    Ok(Cmd::Stop) | Err(mpsc::TryRecvError::Disconnected) => break,
+                    Ok(Cmd::Start { reply, .. }) => {
+                        let _ = reply.send(Err("já tem um compartilhamento em andamento".into()));
+                    }
+                    Err(mpsc::TryRecvError::Empty) => {}
+                }
+                match frames.recv_timeout(Duration::from_millis(100)) {
+                    Ok(f) => {
+                        if matches!(out.try_send(f), Err(mpsc::TrySendError::Disconnected(_))) {
+                            break;
+                        }
+                    }
+                    Err(mpsc::RecvTimeoutError::Timeout) => {}
+                    Err(mpsc::RecvTimeoutError::Disconnected) => {
+                        dead = true;
+                        break;
+                    }
+                }
+            }
+            let _ = recorder.stop();
+            if dead {
+                recs.remove(&id); // a captura morreu: na próxima vez cria outra
+            }
+        }
+    }
 }
 
 /// Último quadro decodificado de uma tela (RGBA).

@@ -1,6 +1,78 @@
 import { Theme } from "theme.slint";
 import { AppState } from "state.slint";
-import { Icon, Button } from "components.slint";
+import { Icon, Button, IconButton } from "components.slint";
+
+// Tela de alguém em janelinha, no canto (para ver o chat ao mesmo tempo)
+export component MiniScreen inherits Rectangle {
+    height: self.width * 9 / 16 + 40px;
+    border-radius: 14px;
+    background: #000000;
+    border-width: 1px;
+    border-color: Theme.border;
+    drop-shadow-blur: 20px;
+    drop-shadow-color: #00000070;
+    clip: true;
+    TouchArea {
+        mouse-cursor: pointer;
+        double-clicked => { root.expand(); }
+    }
+    function expand() {
+        if AppState.current-server != AppState.voice-server { AppState.open-server(AppState.voice-server); }
+        AppState.page = "server";
+        AppState.screen-minimized = false;
+    }
+    VerticalLayout {
+        Rectangle {
+            height: 40px;
+            background: Theme.panel;
+            HorizontalLayout {
+                padding-left: 10px;
+                padding-right: 6px;
+                spacing: 6px;
+                Rectangle {
+                    y: (parent.height - self.height) / 2;
+                    width: live.preferred-width + 10px;
+                    height: 18px;
+                    border-radius: 4px;
+                    background: Theme.danger;
+                    live := Text { text: "AO VIVO"; color: #ffffff; font-size: 9px; font-weight: 800; }
+                }
+                Text {
+                    text: AppState.watching-name;
+                    color: Theme.text;
+                    font-weight: 700;
+                    font-size: 13px;
+                    overflow: elide;
+                    vertical-alignment: center;
+                    horizontal-stretch: 1;
+                }
+                IconButton {
+                    y: (parent.height - self.height) / 2;
+                    size: 28px;
+                    icon: @image-url("icons/maximize.svg");
+                    tooltip: "Ampliar";
+                    clicked => { root.expand(); }
+                }
+                IconButton {
+                    y: (parent.height - self.height) / 2;
+                    size: 28px;
+                    icon: @image-url("icons/x.svg");
+                    tooltip: "Parar de assistir";
+                    clicked => { AppState.stop-watching(); }
+                }
+            }
+        }
+        Rectangle {
+            vertical-stretch: 1;
+            if AppState.share-has-frame: Image {
+                width: parent.width;
+                height: parent.height;
+                source: AppState.share-frame;
+                image-fit: contain;
+            }
+        }
+    }
+}
 
 // Tela de alguém da call, no lugar do chat
 export component ScreenView inherits Rectangle {
@@ -35,6 +107,13 @@ export component ScreenView inherits Rectangle {
                     color: Theme.text-faint;
                     font-size: Theme.font-small;
                     vertical-alignment: center;
+                }
+                IconButton {
+                    y: (parent.height - self.height) / 2;
+                    size: 34px;
+                    icon: @image-url("icons/minimize.svg");
+                    tooltip: "Minimizar (ver o chat)";
+                    clicked => { AppState.screen-minimized = true; }
                 }
                 Button {
                     y: (parent.height - self.height) / 2;

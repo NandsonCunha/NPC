@@ -36,6 +36,8 @@ shots=(
   "config-membro:server2,settings,dark"
   "teste-mic:server,mic-test,dark"
   "assistindo-tela:server,voice,watch,dark"
+  "tela-minimizada:server,voice,watch,chat,dark"
+  "escolher-tela:server,voice,share,dark"
 )
 
 for s in "${shots[@]}"; do

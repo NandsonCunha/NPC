@@ -12,6 +12,14 @@ export struct ServerItem {
     has-icon: bool,
 }
 
+// O que compartilhar (janela de escolha do Windows/X11)
+export struct ShareSource {
+    name: string,
+    window: bool,            // janela de programa (senão, tela inteira)
+    thumb: image,
+    has-thumb: bool,
+}
+
 // Cargo (configurações do servidor)
 export struct RoleItem {
     id: int,

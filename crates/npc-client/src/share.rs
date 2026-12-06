@@ -4,11 +4,12 @@ use std::cell::RefCell;
 use std::rc::Rc;
 use std::time::Duration;
 
-use npc_client::screen::{ShareState, Sharer, Viewer};
+use npc_client::screen::{self, ShareState, Sharer, Source, Viewer};
 use npc_common::protocol::ClientMsg;
 use slint::{ComponentHandle, SharedString, Timer, TimerMode};
 
-use crate::{AppState, AppWindow, Ctx};
+use crate::ui_models::model;
+use crate::{AppState, AppWindow, Ctx, ShareSource};
 
 /// Para de compartilhar (e avisa o host, se já tinha avisado).
 pub fn stop_share(c: &mut Ctx, app: &AppState) {
@@ -51,6 +52,127 @@ pub fn check_watching(c: &mut Ctx, app: &AppState) {
     }
 }
 
+/// Abre a janela de escolha e carrega telas e janelas (com miniatura) em segundo plano.
+fn open_picker(ui: &AppWindow) {
+    let app = ui.global::<AppState>();
+    app.set_share_sources(model(vec![]));
+    app.set_share_sources_loading(true);
+    app.set_dialog("share-picker".into());
+    if app.get_demo() {
+        show_sources(ui, demo_sources());
+        return;
+    }
+    let weak = ui.as_weak();
+    std::thread::spawn(move || {
+        let list = screen::list_sources();
+        let _ = slint::invoke_from_event_loop(move || {
+            if let Some(ui) = weak.upgrade() {
+                show_sources(&ui, list);
+            }
+        });
+    });
+}
+
+fn show_sources(ui: &AppWindow, list: Vec<screen::SourceInfo>) {
+    let app = ui.global::<AppState>();
+    let items: Vec<ShareSource> = list
+        .iter()
+        .map(|s| {
+            let (thumb, has_thumb) = match &s.thumb {
+                Some((w, h, rgba)) => {
+                    (slint::Image::from_rgba8(slint::SharedPixelBuffer::clone_from_slice(rgba, *w, *h)), true)
+                }
+                None => (slint::Image::default(), false),
+            };
+            ShareSource {
+                name: s.name.as_str().into(),
+                window: matches!(s.source, Source::Window(_)),
+                thumb,
+                has_thumb,
+            }
+        })
+        .collect();
+    SOURCES.with(|v| *v.borrow_mut() = list.iter().map(|s| s.source).collect());
+    app.set_share_sources(model(items));
+    app.set_share_sources_loading(false);
+}
+
+/// Exemplos para o modo demonstração.
+fn demo_sources() -> Vec<screen::SourceInfo> {
+    let fake = |r: u8, g: u8, b: u8| {
+        let (w, h) = (320u32, 180u32);
+        let mut px = Vec::with_capacity((w * h * 4) as usize);
+        for y in 0..h {
+            for x in 0..w {
+                let top = y < 16;
+                px.extend_from_slice(&if top {
+                    [30, 32, 48, 255]
+                } else {
+                    [r, g.saturating_add((x / 8) as u8), b, 255]
+                });
+            }
+        }
+        Some((w, h, px))
+    };
+    vec![
+        screen::SourceInfo { source: Source::Monitor(1), name: "Tela inteira".into(), thumb: fake(40, 60, 120) },
+        screen::SourceInfo {
+            source: Source::Window(2),
+            name: "Partida ranqueada · jogo".into(),
+            thumb: fake(60, 120, 70),
+        },
+        screen::SourceInfo {
+            source: Source::Window(3),
+            name: "Planilha do campeonato · navegador".into(),
+            thumb: fake(200, 200, 210),
+        },
+    ]
+}
+
+thread_local! {
+    /// Fontes mostradas na janela de escolha (mesma ordem da lista da interface).
+    static SOURCES: RefCell<Vec<Source>> = const { RefCell::new(Vec::new()) };
+}
+
+/// Começa a compartilhar. O host só fica sabendo quando a imagem começar a sair.
+fn begin(ui: &AppWindow, ctx: &Rc<RefCell<Ctx>>, timer: &Rc<Timer>, source: Option<Source>) {
+    let app = ui.global::<AppState>();
+    let mut c = ctx.borrow_mut();
+    let Some(link) = c.voice_server_index(&app).and_then(|i| c.data.servers[i].voice_link.clone()) else {
+        app.set_toast("Entre numa call para compartilhar a tela".into());
+        return;
+    };
+    c.sharer = Some(Sharer::start(link.video_out.clone(), link.need_key.clone(), source));
+    c.share_announced = false;
+    app.set_sharing(true);
+    drop(c);
+
+    let (ui, ctx) = (ui.as_weak(), ctx.clone());
+    timer.start(TimerMode::Repeated, Duration::from_millis(300), move || {
+        let Some(ui) = ui.upgrade() else { return };
+        let app = ui.global::<AppState>();
+        let Ok(mut c) = ctx.try_borrow_mut() else { return };
+        let Some(state) = c.sharer.as_ref().map(|s| s.state()) else { return };
+        match state {
+            ShareState::Choosing => {}
+            ShareState::Live if !c.share_announced => {
+                if let Some(s) = c.voice_server_index(&app).and_then(|i| c.data.servers.get_mut(i)) {
+                    s.send(ClientMsg::StartShare);
+                }
+                c.share_announced = true;
+                app.set_toast("Compartilhando a sua tela".into());
+            }
+            ShareState::Live => {}
+            ShareState::Ended(why) => {
+                stop_share(&mut c, &app);
+                if let Some(why) = why {
+                    app.set_toast(format!("Compartilhamento de tela: {why}").into());
+                }
+            }
+        }
+    });
+}
+
 pub fn install(ui: &AppWindow, ctx: &Rc<RefCell<Ctx>>) {
     let app = ui.global::<AppState>();
     let share_timer = Rc::new(Timer::default());
@@ -59,52 +181,43 @@ pub fn install(ui: &AppWindow, ctx: &Rc<RefCell<Ctx>>) {
     app.on_toggle_share({
         let (ui, ctx, timer) = (ui.as_weak(), ctx.clone(), share_timer.clone());
         move || {
-            let ui = ui.unwrap();
-            let app = ui.global::<AppState>();
+            let ui_s = ui.unwrap();
+            let app = ui_s.global::<AppState>();
             let mut c = ctx.borrow_mut();
-            if c.demo {
-                app.set_sharing(!app.get_sharing());
-                return;
-            }
-            if c.sharer.is_some() {
+            if c.sharer.is_some() || (c.demo && app.get_sharing()) {
                 stop_share(&mut c, &app);
                 app.set_toast("Você parou de compartilhar a tela".into());
                 return;
             }
-            let Some(link) = c.voice_server_index(&app).and_then(|i| c.data.servers[i].voice_link.clone()) else {
+            if !c.demo && c.voice_server_index(&app).and_then(|i| c.data.servers[i].voice_link.as_ref()).is_none() {
                 app.set_toast("Entre numa call para compartilhar a tela".into());
                 return;
-            };
-            // Abre a escolha de tela do sistema; o host só fica sabendo quando a imagem começar
-            c.sharer = Some(Sharer::start(link.video_out.clone(), link.need_key.clone()));
-            c.share_announced = false;
-            app.set_sharing(true);
-            drop(c);
+            }
+            if c.demo || screen::needs_picker() {
+                // Windows/X11: a nossa janela de escolha (no Wayland é a do sistema)
+                drop(c);
+                open_picker(&ui_s);
+            } else {
+                drop(c);
+                begin(&ui_s, &ctx, &timer, None);
+            }
+        }
+    });
 
-            let (ui, ctx) = (ui.as_weak(), ctx.clone());
-            timer.start(TimerMode::Repeated, Duration::from_millis(300), move || {
-                let Some(ui) = ui.upgrade() else { return };
-                let app = ui.global::<AppState>();
-                let Ok(mut c) = ctx.try_borrow_mut() else { return };
-                let Some(state) = c.sharer.as_ref().map(|s| s.state()) else { return };
-                match state {
-                    ShareState::Choosing => {}
-                    ShareState::Live if !c.share_announced => {
-                        if let Some(s) = c.voice_server_index(&app).and_then(|i| c.data.servers.get_mut(i)) {
-                            s.send(ClientMsg::StartShare);
-                        }
-                        c.share_announced = true;
-                        app.set_toast("Compartilhando a sua tela".into());
-                    }
-                    ShareState::Live => {}
-                    ShareState::Ended(why) => {
-                        stop_share(&mut c, &app);
-                        if let Some(why) = why {
-                            app.set_toast(format!("Compartilhamento de tela: {why}").into());
-                        }
-                    }
-                }
-            });
+    app.on_pick_share_source({
+        let (ui, ctx, timer) = (ui.as_weak(), ctx.clone(), share_timer.clone());
+        move |i| {
+            let ui = ui.unwrap();
+            let app = ui.global::<AppState>();
+            app.set_dialog(SharedString::new());
+            let source = SOURCES.with(|v| v.borrow().get(i as usize).copied());
+            if ctx.borrow().demo {
+                app.set_sharing(true);
+                return;
+            }
+            if let Some(src) = source {
+                begin(&ui, &ctx, &timer, Some(src));
+            }
         }
     });
 
@@ -120,6 +233,7 @@ pub fn install(ui: &AppWindow, ctx: &Rc<RefCell<Ctx>>) {
             app.set_watching_name(name.into());
             app.set_share_info(SharedString::new());
             app.set_watching(id);
+            app.set_screen_minimized(false);
             app.set_call_minimized(true); // a tela ocupa o lugar do chat; a call fica no cantinho
             if c.demo {
                 return;
