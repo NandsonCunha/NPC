@@ -12,6 +12,8 @@ npc-common = { workspace = true }
 # Host embutido: "Criar servidor" roda o servidor dentro do próprio app
 npc-host = { path = "../npc-host" }
 anyhow = { workspace = true }
+# Pasta Downloads (onde o arquivo do perfil é exportado)
+dirs = { workspace = true }
 chrono = { workspace = true }
 slint = { workspace = true }
 tokio = { workspace = true }
@@ -42,11 +44,15 @@ windows = { version = "0.62", features = [
     "Win32_Graphics_Dwm",
     "Win32_UI_WindowsAndMessaging",
     "Win32_UI_HiDpi",
+    "Win32_UI_Input_KeyboardAndMouse",
     "Win32_Graphics_Direct3D",
     "Win32_Graphics_Direct3D11",
     "Win32_Graphics_Dxgi",
     "Win32_Graphics_Dxgi_Common",
     "Win32_System_WinRT",
+    "Win32_System_Registry",
+    "UI_Notifications",
+    "Data_Xml_Dom",
     "Win32_System_WinRT_Direct3D11",
     "Win32_System_WinRT_Graphics_Capture",
 ] }

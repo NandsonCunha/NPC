@@ -1,4 +1,4 @@
-import { ServerItem, ChannelItem, MessageItem, MemberItem, VoiceParticipant, BanItem, RoleItem, InviteItem, ShareSource } from "components.slint";
+import { ServerItem, ChannelItem, MessageItem, MemberItem, VoiceParticipant, BanItem, RoleItem, InviteItem, ShareSource, MentionOption } from "components.slint";
 
 // Estado compartilhado entre a interface e o Rust.
 export global AppState {
@@ -7,6 +7,17 @@ export global AppState {
     in property <[ChannelItem]> text-channels;
     in property <[ChannelItem]> voice-channels;
     in property <[MessageItem]> messages;
+    in property <[MentionOption]> mention-options;   // sugestões ao digitar @
+    // Imagem escolhida para enviar (aparece em cima do campo de texto)
+    in property <bool> has-attachment: false;
+    in property <image> attachment;
+    in property <string> attachment-info;            // "1280×720 · 180 KB"
+    in property <bool> attachment-busy: false;       // preparando a imagem
+    // Imagem aberta grande
+    in-out property <bool> viewer-open: false;
+    in property <image> viewer-image;
+    in property <int> viewer-w;
+    in property <int> viewer-h;
     in property <[MemberItem]> members;
     in property <[VoiceParticipant]> participants;
 
@@ -104,12 +115,20 @@ export global AppState {
     in-out property <string> my-status: "online";
     in property <string> my-fingerprint;
     in property <string> my-username;
+    in property <image> my-picture;                  // minha foto de perfil
+    in property <bool> my-has-picture: false;
 
     // Login
     in-out property <bool> logged-in: false;
     in-out property <bool> login-busy: false;
     in-out property <string> login-error;
+    in-out property <string> login-file;             // caminho do arquivo de perfil escolhido
+    in-out property <string> login-file-name;
+    in property <bool> my-backed-up: true;           // já exportou o perfil? (senão, mostra o aviso)
     in-out property <bool> push-to-talk: false;
+    in property <string> ptt-key: "Shift+V";         // atalho do aperte para falar
+    in property <bool> ptt-supported: true;          // o sistema deixa ler o teclado com o jogo na frente?
+    in-out property <bool> ptt-capturing: false;     // esperando a pessoa apertar a tecla nova
     in-out property <bool> noise-suppression: true;  // filtro de ruído do microfone
     // Teste de microfone
     in property <float> mic-level: 0;                // 0..1
@@ -122,6 +141,12 @@ export global AppState {
     callback go-home();
     callback open-channel(int);
     callback send-message(string);
+    callback composer-edited(string);                // texto do campo mudou (sugestões de @)
+    pure callback pick-mention(string, string) -> string; // texto, nome → texto completado
+    callback pick-image();
+    callback clear-attachment();
+    callback open-image(string);                     // identificador
+    callback save-image();
     callback join-voice(int);
     callback leave-voice();
     callback toggle-mute();
@@ -131,6 +156,9 @@ export global AppState {
     callback pick-share-source(int);
     callback stop-watching();
     callback set-noise-filter(bool);
+    callback set-push-to-talk(bool);
+    callback set-ptt-key(string, bool, bool, bool);  // tecla (event.text), shift, ctrl, alt
+    callback set-ptt-mouse(bool);                    // botão lateral: true = Voltar, false = Avançar
     callback open-mic-test();
     callback close-mic-test();
     callback set-peer-volume(int, float);            // id, volume (0..2), só para mim
@@ -138,6 +166,8 @@ export global AppState {
     callback force-mute-peer(int, bool);             // admin: mutar alguém na call
     callback disconnect-peer(int);                   // admin: tirar alguém da call
     callback save-profile(string, string, string);   // nome, bio, status
+    callback pick-avatar();                          // escolher foto de perfil
+    callback remove-avatar();
     callback create-server(string, string);          // nome, descrição
     callback join-invite(string);
     callback create-invite();                        // usa invite-expiry
@@ -173,10 +203,14 @@ export global AppState {
     callback export-backup();
     callback restore-backup();
     callback net-poll();                             // o Rust avisa que chegaram eventos da rede
-    callback login(string, string, string);          // usuário, senha, confirmação
+    callback create-account(string, string, string); // usuário, senha, confirmação
+    callback pick-profile-file();                    // escolhe o .npc (vai para login-file)
+    callback open-profile-file(string);              // senha do arquivo escolhido
+    callback export-profile();                       // "Salvar como" do arquivo do perfil (abre em Downloads)
     callback logged-in-done();                       // chamado pelo Rust ao terminar o login
     callback logout();
-    pure callback login-problems(string, string) -> string;   // usuário, senha → o que falta
+    pure callback username-problem(string) -> string;            // "" = usuário aceito
+    pure callback password-problems(string, string) -> string;   // usuário, senha → o que falta
     callback quit();
 
     public function open-profile() {

@@ -624,6 +624,108 @@ async fn expulso_volta_sem_cargo() {
 }
 
 #[tokio::test]
+async fn foto_de_perfil_chega_para_os_outros() {
+    let t = setup().await;
+    let inv = t.invite(None, None).await;
+    let mut l = Session::connect(&inv, &Identity::generate(), "Lucas").await.unwrap();
+    let mut b = Session::connect(&inv, &Identity::generate(), "Bia").await.unwrap();
+    let lucas_id = l.welcome.me.id;
+    assert!(l.welcome.me.avatar.is_none());
+
+    // Não aceita o que não é PNG
+    l.send(&ClientMsg::SetAvatar { png: Some(b"isso nao e png".to_vec()) }).await.unwrap();
+    expect(&mut l, |m| matches!(m, ServerMsg::Error { code: ErrorCode::InvalidInput, .. })).await;
+
+    // Lucas põe uma foto: a Bia recebe o identificador e baixa a foto
+    let png = b"\x89PNG\r\n\x1a\nfoto do lucas".to_vec();
+    let id = npc_common::protocol::avatar_id(&png);
+    l.send(&ClientMsg::SetAvatar { png: Some(png.clone()) }).await.unwrap();
+    expect(&mut b, |m| matches!(m, ServerMsg::MemberUpdated(u) if u.id == lucas_id && u.avatar == Some(id))).await;
+    b.send(&ClientMsg::FetchAvatars { user_ids: vec![lucas_id, lucas_id, 9999] }).await.unwrap();
+    let ServerMsg::Avatar { user_id, png: got } = expect(&mut b, |m| matches!(m, ServerMsg::Avatar { .. })).await
+    else {
+        unreachable!()
+    };
+    assert_eq!((user_id, got), (lucas_id, Some(png)));
+
+    // Quem entra depois já vê o identificador na lista de membros
+    let r = Session::connect(&inv, &Identity::generate(), "Rafa").await.unwrap();
+    assert_eq!(r.welcome.members.iter().find(|u| u.id == lucas_id).unwrap().avatar, Some(id));
+
+    // Tirar a foto
+    l.send(&ClientMsg::SetAvatar { png: None }).await.unwrap();
+    expect(&mut b, |m| matches!(m, ServerMsg::MemberUpdated(u) if u.id == lucas_id && u.avatar.is_none())).await;
+
+    t.running.shutdown().await;
+}
+
+#[tokio::test]
+async fn imagem_no_chat_chega_e_respeita_limites() {
+    let t = setup().await;
+    let inv = t.invite(None, None).await;
+    let mut l = Session::connect(&inv, &Identity::generate(), "Lucas").await.unwrap();
+    let mut b = Session::connect(&inv, &Identity::generate(), "Bia").await.unwrap();
+    let geral = l.welcome.channels.iter().find(|c| c.kind == ChannelKind::Text).unwrap().id;
+    let jpeg = |n: u8| [&[0xFF, 0xD8, 0xFF][..], &[n; 100]].concat();
+
+    // Não é JPEG, ou tamanho absurdo: recusa
+    let bad = ClientMsg::SendImage {
+        channel_id: geral,
+        content: String::new(),
+        jpeg: b"png?".to_vec(),
+        width: 10,
+        height: 10,
+    };
+    l.send(&bad).await.unwrap();
+    expect(&mut l, |m| matches!(m, ServerMsg::Error { code: ErrorCode::InvalidInput, .. })).await;
+    let huge =
+        ClientMsg::SendImage { channel_id: geral, content: String::new(), jpeg: jpeg(1), width: 5000, height: 10 };
+    l.send(&huge).await.unwrap();
+    expect(&mut l, |m| matches!(m, ServerMsg::Error { code: ErrorCode::InvalidInput, .. })).await;
+
+    // Imagem sem texto: a Bia recebe a mensagem e baixa a imagem
+    let img = jpeg(7);
+    let id = npc_common::protocol::image_id(&img);
+    l.send(&ClientMsg::SendImage {
+        channel_id: geral,
+        content: String::new(),
+        jpeg: img.clone(),
+        width: 640,
+        height: 480,
+    })
+    .await
+    .unwrap();
+    let ServerMsg::MessageCreated(m) = expect(&mut b, |m| matches!(m, ServerMsg::MessageCreated(_))).await else {
+        unreachable!()
+    };
+    assert_eq!(m.image, Some(npc_common::protocol::ImageRef { id, width: 640, height: 480 }));
+    assert_eq!(m.content.as_deref(), Some(""));
+    b.send(&ClientMsg::FetchImages { ids: vec![id] }).await.unwrap();
+    let ServerMsg::Image { jpeg: got, .. } = expect(&mut b, |m| matches!(m, ServerMsg::Image { .. })).await else {
+        unreachable!()
+    };
+    assert_eq!(got, Some(img));
+
+    // Apagou a mensagem: a imagem some do host também
+    l.send(&ClientMsg::DeleteMessage { message_id: m.id }).await.unwrap();
+    expect(&mut b, |m| matches!(m, ServerMsg::MessageDeleted { .. })).await;
+    b.send(&ClientMsg::FetchImages { ids: vec![id] }).await.unwrap();
+    expect(&mut b, |m| matches!(m, ServerMsg::Image { jpeg: None, .. })).await;
+
+    // Limite de espaço: as mais antigas saem primeiro
+    let db = &t.running.hub.db;
+    for n in 0..3u8 {
+        db::store_image(db, &[n; 8], &[n; 1000]).await.unwrap();
+        tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+    }
+    db::prune_images(db, 2000).await.unwrap();
+    assert!(db::image(db, &[0; 8]).await.unwrap().is_none());
+    assert!(db::image(db, &[2; 8]).await.unwrap().is_some());
+
+    t.running.shutdown().await;
+}
+
+#[tokio::test]
 async fn silenciado_nao_burla_editando_mensagem_antiga() {
     let t = setup().await;
     let inv = t.invite(None, None).await;

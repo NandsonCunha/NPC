@@ -81,6 +81,8 @@ component Tile inherits Rectangle {
         visible: !my-preview;
         initials: p.initials;
         tint: p.color;
+        picture: p.picture;
+        has-picture: p.has-picture;
         size: min(parent.width, parent.height) * 0.42;
         y: (parent.height - self.height) / 2 - 10px;
         opacity: p.local-muted ? 0.45 : 1;
@@ -330,6 +332,8 @@ export component MiniCall inherits Rectangle {
                 Avatar {
                     initials: p.initials;
                     tint: p.color;
+                    picture: p.picture;
+                    has-picture: p.has-picture;
                     size: 28px;
                     ring: p.speaking && !p.muted && !p.forced && !p.local-muted;
                     opacity: p.local-muted ? 0.45 : 1;
@@ -496,6 +500,8 @@ component MembersPanel inherits VerticalLayout {
                             y: (parent.height - self.height) / 2;
                             initials: m.initials;
                             tint: m.color;
+                            picture: m.picture;
+                            has-picture: m.has-picture;
                             size: 32px;
                             status: m.status;
                         }

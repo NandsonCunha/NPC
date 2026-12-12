@@ -32,6 +32,76 @@ pub fn server_icon(s: &ServerConn) -> Option<slint::Image> {
     })
 }
 
+thread_local! {
+    /// Fotos de perfil já decodificadas, por identificador.
+    static AVATARS: std::cell::RefCell<std::collections::HashMap<[u8; 8], slint::Image>> = Default::default();
+}
+
+/// Foto de perfil como imagem da interface (`None` = sem foto ou ainda não baixou).
+pub fn avatar_image(id: Option<[u8; 8]>) -> Option<slint::Image> {
+    let id = id?;
+    AVATARS.with(|c| {
+        if let Some(img) = c.borrow().get(&id) {
+            return Some(img.clone());
+        }
+        let png = npc_client::avatars::load(&id)?;
+        let rgba = image::load_from_memory(&png).ok()?.to_rgba8();
+        let buf =
+            slint::SharedPixelBuffer::<slint::Rgba8Pixel>::clone_from_slice(rgba.as_raw(), rgba.width(), rgba.height());
+        let img = slint::Image::from_rgba8(buf);
+        c.borrow_mut().insert(id, img.clone());
+        Some(img)
+    })
+}
+
+thread_local! {
+    /// Miniaturas das imagens do chat já decodificadas (limitado, para não gastar memória).
+    static THUMBS: std::cell::RefCell<std::collections::HashMap<[u8; 8], slint::Image>> = Default::default();
+}
+
+fn jpeg_image(bytes: &[u8]) -> Option<slint::Image> {
+    let rgba = image::load_from_memory(bytes).ok()?.to_rgba8();
+    let buf =
+        slint::SharedPixelBuffer::<slint::Rgba8Pixel>::clone_from_slice(rgba.as_raw(), rgba.width(), rgba.height());
+    Some(slint::Image::from_rgba8(buf))
+}
+
+/// Miniatura de uma imagem do chat (`None` = ainda não está neste PC).
+fn thumb_image(id: &[u8; 8]) -> Option<slint::Image> {
+    THUMBS.with(|c| {
+        if let Some(img) = c.borrow().get(id) {
+            return Some(img.clone());
+        }
+        let img = jpeg_image(&npc_client::images::load_thumb(id)?)?;
+        let mut c = c.borrow_mut();
+        if c.len() >= 150 {
+            c.clear();
+        }
+        c.insert(*id, img.clone());
+        Some(img)
+    })
+}
+
+/// Prévia da imagem escolhida para enviar.
+pub fn preview_image(jpeg: &[u8]) -> Option<slint::Image> {
+    jpeg_image(jpeg)
+}
+
+/// A imagem inteira, para abrir grande: `(imagem, largura, altura)`.
+pub fn full_image(id: &[u8; 8]) -> Option<(slint::Image, u32, u32)> {
+    let img = jpeg_image(&npc_client::images::load(id)?)?;
+    let s = img.size();
+    Some((img, s.width, s.height))
+}
+
+/// Nome mostrado de um membro (eu com o meu nome local).
+pub fn display_name(s: &ServerConn, id: i64, me: &Me) -> Option<String> {
+    if s.me.as_ref().is_some_and(|u| u.id == id) {
+        return Some(me.name.to_string());
+    }
+    s.member(id).map(|u| u.display_name.clone())
+}
+
 fn rgb_color(c: u32) -> Color {
     Color::from_rgb_u8((c >> 16) as u8, (c >> 8) as u8, c as u8)
 }
@@ -48,6 +118,8 @@ pub struct Me<'a> {
     pub name: &'a str,
     pub color: Color,
     pub status: &'a str,
+    /// Minha foto (identificador), deste PC.
+    pub avatar: Option<[u8; 8]>,
 }
 
 fn server_item(s: &ServerConn) -> ServerItem {
@@ -58,6 +130,8 @@ fn server_item(s: &ServerConn) -> ServerItem {
         color: color_for(&npc_common::PublicKey(s.invite.fingerprint)),
         online: s.members.iter().filter(|m| m.online).count() as i32,
         unread: !s.muted && s.any_unread(),
+        // Menção avisa mesmo com o servidor silenciado
+        mentioned: s.any_mentioned(),
         status: s.status.key().into(),
         has_icon: s.info.icon.is_some(),
         icon: server_icon(s).unwrap_or_default(),
@@ -74,6 +148,7 @@ fn channel_items(s: &ServerConn, kind: ChannelKind) -> Vec<ChannelItem> {
             kind: if kind == ChannelKind::Voice { "voice" } else { "text" }.into(),
             // O canal aberto não mostra contador
             unread: if s.current_channel == Some(c.id) { 0 } else { s.unread(c.id) },
+            mentioned: s.current_channel != Some(c.id) && s.mentioned(c.id),
             connected: s.voice.iter().filter(|v| v.channel_id == c.id).count() as i32,
         })
         .collect()
@@ -97,7 +172,10 @@ fn member_items(s: &ServerConn, me: &Me) -> Vec<MemberItem> {
             let can_roles = owner && !mine && !s.info.roles.is_empty();
             // Cargo mostrado: o primeiro que a pessoa tem (na ordem do servidor)
             let role = s.info.roles.iter().find(|r| m.roles.contains(&r.id));
+            let picture = avatar_image(if mine { me.avatar } else { m.avatar });
             MemberItem {
+                has_picture: picture.is_some(),
+                picture: picture.unwrap_or_default(),
                 id: m.id as i32,
                 can_moderate: can_mute || can_kick || can_ban || can_roles,
                 can_mute,
@@ -136,20 +214,39 @@ fn message_items(s: &ServerConn, channel: i64, me: &Me) -> Vec<MessageItem> {
     let Some(msgs) = s.messages.get(&channel) else { return vec![] };
     let mut out = Vec::with_capacity(msgs.len());
     let mut prev: Option<(i64, i64)> = None; // (autor, horário)
+    let mut missing = vec![];
     for m in msgs {
         let Some(text) = &m.content else { continue };
         let mine = Some(m.author_id) == my_id;
-        let (name, color) = if mine {
-            (me.name.to_string(), me.color)
+        let (name, color, avatar) = if mine {
+            (me.name.to_string(), me.color, me.avatar)
         } else {
             match s.member(m.author_id) {
-                Some(u) => (u.display_name.clone(), color_for(&u.public_key)),
+                Some(u) => (u.display_name.clone(), color_for(&u.public_key), u.avatar),
                 // Saiu ou foi expulso: as mensagens antigas continuam
-                None => ("Ex-membro".to_string(), crate::util::rgb(0x565f89)),
+                None => ("Ex-membro".to_string(), crate::util::rgb(0x565f89), None),
             }
         };
+        let picture = avatar_image(avatar);
         let grouped = prev.is_some_and(|(a, t)| a == m.author_id && m.created_at - t < GROUP_WINDOW_MS);
+        let (image_state, image) = match &m.image {
+            None => ("", None),
+            Some(i) if s.images_gone.contains(&i.id) => ("gone", None),
+            Some(i) => match thumb_image(&i.id) {
+                Some(img) => ("ok", Some(img)),
+                None => {
+                    missing.push(i.id);
+                    ("loading", None)
+                }
+            },
+        };
         out.push(MessageItem {
+            mentions_me: s.mentions_me(m),
+            image_state: image_state.into(),
+            image: image.unwrap_or_default(),
+            image_w: m.image.map(|i| i.width as i32).unwrap_or(0),
+            image_h: m.image.map(|i| i.height as i32).unwrap_or(0),
+            image_key: m.image.map(|i| hex::encode(i.id)).unwrap_or_default().into(),
             id: m.id as i32,
             can_edit: mine,
             can_delete: mine || s.can(perm::MANAGE_MESSAGES),
@@ -157,14 +254,18 @@ fn message_items(s: &ServerConn, channel: i64, me: &Me) -> Vec<MessageItem> {
             author: name.as_str().into(),
             initials: initials(&name).into(),
             color,
-            text: text.as_str().into(),
+            text: npc_client::mentions::decode(text, |id| display_name(s, id, me)).into(),
             time: format_time(m.created_at).into(),
             mine,
             grouped,
             edited: m.edited_at.is_some(),
+            has_picture: picture.is_some(),
+            picture: picture.unwrap_or_default(),
         });
         prev = Some((m.author_id, m.created_at));
     }
+    // Só baixa as imagens do canal que está aberto
+    s.request_images(&missing);
     out
 }
 
@@ -184,14 +285,15 @@ pub fn voice_participants(
         .filter(|v| v.channel_id == channel)
         .map(|v| {
             let mine = Some(v.user_id) == my_id;
-            let (name, color, key) = if mine {
-                (me.name.to_string(), me.color, String::new())
+            let (name, color, key, avatar) = if mine {
+                (me.name.to_string(), me.color, String::new(), me.avatar)
             } else {
                 match s.member(v.user_id) {
-                    Some(u) => (u.display_name.clone(), color_for(&u.public_key), u.public_key.to_hex()),
-                    None => ("Alguém".to_string(), crate::util::rgb(0x565f89), String::new()),
+                    Some(u) => (u.display_name.clone(), color_for(&u.public_key), u.public_key.to_hex(), u.avatar),
+                    None => ("Alguém".to_string(), crate::util::rgb(0x565f89), String::new(), None),
                 }
             };
+            let picture = avatar_image(avatar);
             let (volume, local_muted) = if mine { (1.0, false) } else { prefs.get(&key) };
             VoiceParticipant {
                 id: v.user_id as i32,
@@ -208,6 +310,8 @@ pub fn voice_participants(
                 sharing: v.sharing,
                 viewer_count: if v.sharing { viewer_ids(s, channel, v.user_id).count() as i32 } else { 0 },
                 viewers: if v.sharing { share_viewers(s, channel, v.user_id).into() } else { SharedString::new() },
+                has_picture: picture.is_some(),
+                picture: picture.unwrap_or_default(),
             }
         })
         .collect();

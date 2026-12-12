@@ -88,8 +88,24 @@ export component ProfilePage inherits Rectangle {
                             Avatar {
                                 initials: AppState.my-initials;
                                 tint: AppState.my-color;
+                                picture: AppState.my-picture;
+                                has-picture: AppState.my-has-picture;
                                 size: 88px;
                                 status: AppState.my-status;
+                            }
+                            // Clicar na foto troca a foto
+                            photo-ta := TouchArea {
+                                mouse-cursor: pointer;
+                                clicked => { AppState.pick-avatar(); }
+                            }
+                            if photo-ta.has-hover: Rectangle {
+                                x: 6px;
+                                y: 6px;
+                                width: 88px;
+                                height: 88px;
+                                border-radius: 44px;
+                                background: #00000090;
+                                Text { text: "Trocar foto"; color: #ffffff; font-size: Theme.font-small; font-weight: 700; }
                             }
                         }
                         VerticalLayout {
@@ -113,6 +129,21 @@ export component ProfilePage inherits Rectangle {
                     Card {
                         title: "Perfil";
                         subtitle: "É assim que os outros te veem nos servidores em que você entra.";
+                        SectionTitle { text: "FOTO DE PERFIL"; }
+                        HorizontalLayout {
+                            spacing: 10px;
+                            alignment: start;
+                            Button {
+                                text: AppState.my-has-picture ? "Trocar foto..." : "Escolher foto...";
+                                icon: @image-url("icons/pencil.svg");
+                                has-icon: true;
+                                clicked => { AppState.pick-avatar(); }
+                            }
+                            if AppState.my-has-picture: Button {
+                                text: "Remover foto";
+                                clicked => { AppState.remove-avatar(); }
+                            }
+                        }
                         SectionTitle { text: "NOME DE EXIBIÇÃO"; }
                         name-field := Field { text: AppState.my-name; placeholder: "Seu nome"; }
                         SectionTitle { text: "BIO"; }
@@ -151,7 +182,7 @@ export component ProfilePage inherits Rectangle {
                     // Identidade
                     Card {
                         title: "Conta";
-                        subtitle: "Sua conta é calculada a partir do usuário e da senha. Não existe cadastro nem servidor central: em outro computador, é só entrar com os mesmos dados.";
+                        subtitle: "Sua conta é uma chave guardada no arquivo de perfil, trancado com a sua senha. Não existe cadastro nem servidor central: para usar em outro computador, exporte o arquivo e abra-o lá.";
                         Row {
                             label: "Usuário";
                             Text { text: "@" + AppState.my-username; color: Theme.teal; font-weight: 700; vertical-alignment: center; }
@@ -176,14 +207,16 @@ export component ProfilePage inherits Rectangle {
                         }
                         Rectangle {
                             border-radius: Theme.radius;
-                            background: Theme.warning.with-alpha(0.14);
+                            background: (AppState.my-backed-up ? Theme.accent : Theme.warning).with-alpha(0.14);
                             HorizontalLayout {
                                 padding: 12px;
                                 spacing: 10px;
-                                Icon { source: @image-url("icons/key.svg"); tint: Theme.warning; }
+                                Icon { source: @image-url("icons/key.svg"); tint: AppState.my-backed-up ? Theme.accent : Theme.warning; }
                                 Text {
-                                    text: "Não dá para recuperar nem trocar a senha: uma senha diferente vira outra conta. Guarde-a num gerenciador de senhas.";
-                                    color: Theme.warning;
+                                    text: AppState.my-backed-up
+                                        ? "Guarde o arquivo do perfil fora deste computador (pendrive, nuvem...). Sem ele, se este PC estragar, a conta se perde."
+                                        : "Você ainda não exportou o arquivo do seu perfil. Se este computador estragar ou for formatado, você perde a conta.";
+                                    color: AppState.my-backed-up ? Theme.text-muted : Theme.warning;
                                     wrap: word-wrap;
                                     horizontal-stretch: 1;
                                 }
@@ -191,6 +224,14 @@ export component ProfilePage inherits Rectangle {
                         }
                         HorizontalLayout {
                             alignment: end;
+                            spacing: 10px;
+                            Button {
+                                text: "Exportar arquivo do perfil";
+                                icon: @image-url("icons/key.svg");
+                                has-icon: true;
+                                primary: !AppState.my-backed-up;
+                                clicked => { AppState.export-profile(); }
+                            }
                             Button {
                                 text: "Sair desta conta";
                                 icon: @image-url("icons/log-out.svg");
@@ -206,7 +247,7 @@ export component ProfilePage inherits Rectangle {
                         title: "Aparência";
                         SectionTitle { text: "TEMA"; }
                         Segmented {
-                            options: ["Sistema", "Escuro (Tokyo Night)", "Claro (Tokyo Night Day)"];
+                            options: ["Sistema", "Escuro", "Claro"];
                             current: Theme.mode;
                             changed(i) => { Theme.mode = i; }
                         }
@@ -216,12 +257,66 @@ export component ProfilePage inherits Rectangle {
                     Card {
                         title: "Voz";
                         Row {
-                            label: "Push-to-talk";
-                            hint: "O microfone só transmite enquanto você segura a tecla.";
+                            label: "Aperte para falar";
+                            hint: AppState.ptt-supported
+                                ? "O microfone só transmite enquanto você segura o atalho, mesmo com o jogo na frente."
+                                : "Ainda não funciona no Linux: o sistema não deixa ler o teclado fora da janela do NPC.";
                             Switch {
                                 y: (parent.height - self.height) / 2;
+                                opacity: AppState.ptt-supported ? 1 : 0.4;
                                 checked: AppState.push-to-talk;
-                                toggled(v) => { AppState.push-to-talk = v; }
+                                toggled(v) => {
+                                    if AppState.ptt-supported { AppState.set-push-to-talk(v); } else { self.checked = false; }
+                                }
+                            }
+                        }
+                        if AppState.ptt-supported: Row {
+                            label: "Atalho";
+                            hint: AppState.ptt-capturing
+                                ? "Aperte a tecla ou a combinação (ex.: Shift+V). Também vale um botão lateral do mouse. Esc cancela."
+                                : "Clique para trocar. O padrão é Shift+V.";
+                            key-chip := Rectangle {
+                                width: 150px;
+                                height: 36px;
+                                y: (parent.height - self.height) / 2;
+                                border-radius: Theme.radius;
+                                background: AppState.ptt-capturing ? Theme.accent.with-alpha(0.18) : Theme.elevated;
+                                border-width: 1px;
+                                border-color: AppState.ptt-capturing ? Theme.accent : Theme.border;
+                                Text {
+                                    text: AppState.ptt-capturing ? "Aperte..." : AppState.ptt-key;
+                                    color: AppState.ptt-capturing ? Theme.accent : Theme.text;
+                                    font-weight: 700;
+                                    horizontal-alignment: center;
+                                    vertical-alignment: center;
+                                }
+                                TouchArea {
+                                    mouse-cursor: pointer;
+                                    clicked => {
+                                        AppState.ptt-capturing = !AppState.ptt-capturing;
+                                        if AppState.ptt-capturing { key-scope.focus(); }
+                                    }
+                                    pointer-event(e) => {
+                                        if AppState.ptt-capturing && e.kind == PointerEventKind.down {
+                                            if e.button == PointerEventButton.back { AppState.set-ptt-mouse(true); }
+                                            if e.button == PointerEventButton.forward { AppState.set-ptt-mouse(false); }
+                                        }
+                                    }
+                                }
+                                key-scope := FocusScope {
+                                    key-pressed(event) => {
+                                        if !AppState.ptt-capturing { return reject; }
+                                        if event.text == Key.Escape { AppState.ptt-capturing = false; return accept; }
+                                        // Modificador sozinho: espera a outra tecla da combinação
+                                        if event.text == Key.Shift || event.text == Key.ShiftR || event.text == Key.Control
+                                            || event.text == Key.ControlR || event.text == Key.Alt || event.text == Key.AltGr
+                                            || event.text == Key.Meta || event.text == Key.MetaR {
+                                            return accept;
+                                        }
+                                        AppState.set-ptt-key(event.text, event.modifiers.shift, event.modifiers.control, event.modifiers.alt);
+                                        accept
+                                    }
+                                }
                             }
                         }
                         Row {

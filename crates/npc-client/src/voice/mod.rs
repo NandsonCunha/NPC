@@ -27,6 +27,11 @@ use jitter::PeerStream;
 /// ~32 kbps: voz clara gastando pouco (≈ 4 KB/s por pessoa falando).
 const BITRATE: i32 = 32_000;
 
+/// Aperte para falar ligado? (aí o microfone só transmite com o atalho apertado; ver `hotkey`)
+pub static PTT_ON: AtomicBool = AtomicBool::new(false);
+/// O atalho do aperte para falar está apertado agora?
+pub static PTT_HELD: AtomicBool = AtomicBool::new(false);
+
 /// Estado dividido entre as threads de áudio e a interface.
 struct Shared {
     peers: Mutex<HashMap<i64, PeerStream>>,
@@ -261,7 +266,10 @@ fn build_input(host: &cpal::Host, shared: Arc<Shared>, send: UnboundedSender<Vec
             }
             let level = rms(&frame);
             shared.my_level.store(level.to_bits(), Ordering::Relaxed);
-            let talking = vad.active(level) && !shared.muted.load(Ordering::Relaxed);
+            // Aperte para falar: transmite tudo enquanto o atalho está apertado (sem detector de voz)
+            let voice = vad.active(level);
+            let open = if PTT_ON.load(Ordering::Relaxed) { PTT_HELD.load(Ordering::Relaxed) } else { voice };
+            let talking = open && !shared.muted.load(Ordering::Relaxed);
             shared.speaking.store(talking && level > 0.01, Ordering::Relaxed);
             if !talking {
                 continue; // silêncio ou mutado: não envia nada

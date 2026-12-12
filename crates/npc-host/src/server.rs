@@ -270,6 +270,7 @@ impl Hub {
                 id: u.id,
                 public_key: u.public_key,
                 display_name: u.display_name,
+                avatar: u.avatar_id,
             })
             .collect())
     }
@@ -495,6 +496,8 @@ async fn handle_connection(incoming: quinn::Incoming, hub: Arc<Hub>) -> Result<(
 
     // Loop de leitura
     let mut limiter = RateLimiter::new(10.0, 5.0);
+    // Imagens: 3 de uma vez, depois uma a cada 5 s (protege a internet e o disco do host)
+    let mut image_limiter = RateLimiter::new(3.0, 0.2);
     let result = loop {
         let msg = match read_frame::<ClientMsg>(&mut recv).await {
             Ok(Some(m)) => m,
@@ -507,6 +510,10 @@ async fn handle_connection(incoming: quinn::Incoming, hub: Arc<Hub>) -> Result<(
         }
         if !limiter.allow() {
             let _ = tx.send(err(ErrorCode::RateLimited, "calma! muitas mensagens em pouco tempo"));
+            continue;
+        }
+        if matches!(msg, ClientMsg::SendImage { .. }) && !image_limiter.allow() {
+            let _ = tx.send(err(ErrorCode::RateLimited, "calma! espere alguns segundos para mandar outra imagem"));
             continue;
         }
         // Assistir é por conexão (a mesma pessoa pode estar em dois PCs)
@@ -610,7 +617,7 @@ async fn handle_command(
             };
             // Silenciado: a mensagem sai oculta (só o autor e os admins veem)
             let hidden = db::user_by_id(&hub.db, user_id).await?.is_some_and(|u| u.is_muted());
-            let m = db::insert_message(&hub.db, channel_id, user_id, &content, hidden).await?;
+            let m = db::insert_message(&hub.db, channel_id, user_id, &content, hidden, None).await?;
             db::mark_read(&hub.db, user_id, channel_id, m.id).await?;
             hub.broadcast_visible(ServerMsg::MessageCreated(m), hidden, user_id).await;
         }
@@ -624,7 +631,13 @@ async fn handle_command(
             if old.content.is_none() {
                 return reply(err(ErrorCode::NotFound, "mensagem apagada"));
             }
-            let Some(content) = clean_content(&content) else {
+            // Mensagem com imagem pode ficar sem texto
+            let content = if old.image.is_some() && content.trim().is_empty() {
+                Some(String::new())
+            } else {
+                clean_content(&content)
+            };
+            let Some(content) = content else {
                 return reply(err(
                     ErrorCode::InvalidInput,
                     format!("a mensagem precisa ter de 1 a {MAX_MESSAGE_CHARS} caracteres"),
@@ -965,6 +978,65 @@ async fn handle_command(
             reply(ServerMsg::Invites(db::active_invites(&hub.db).await?))?;
         }
         ClientMsg::Ping => reply(ServerMsg::Pong)?,
+        ClientMsg::SetAvatar { png } => {
+            if let Some(p) = &png
+                && (p.len() > MAX_AVATAR_BYTES || !p.starts_with(b"\x89PNG\r\n\x1a\n"))
+            {
+                return reply(err(ErrorCode::InvalidInput, "a foto precisa ser um PNG de até 48 KB"));
+            }
+            db::set_avatar(&hub.db, user_id, png.as_deref()).await?;
+            if let Some(u) = hub.member(user_id).await? {
+                hub.broadcast_member(None, u, false).await;
+            }
+        }
+        ClientMsg::SendImage { channel_id, content, jpeg, width, height } => {
+            if db::channel_kind(&hub.db, channel_id).await? != Some(ChannelKind::Text) {
+                return reply(err(ErrorCode::NotFound, "canal de texto não encontrado"));
+            }
+            // Só confere o básico: o app de quem envia já comprimiu (o host não abre a imagem)
+            if jpeg.len() > MAX_IMAGE_BYTES
+                || !jpeg.starts_with(&[0xFF, 0xD8, 0xFF])
+                || width == 0
+                || height == 0
+                || width > MAX_IMAGE_SIDE
+                || height > MAX_IMAGE_SIDE
+            {
+                return reply(err(ErrorCode::InvalidInput, "imagem inválida ou grande demais"));
+            }
+            let content = if content.trim().is_empty() { Some(String::new()) } else { clean_content(&content) };
+            let Some(content) = content else {
+                return reply(err(
+                    ErrorCode::InvalidInput,
+                    format!("o texto pode ter até {MAX_MESSAGE_CHARS} caracteres"),
+                ));
+            };
+            let id = image_id(&jpeg);
+            db::store_image(&hub.db, &id, &jpeg).await?;
+            let hidden = db::user_by_id(&hub.db, user_id).await?.is_some_and(|u| u.is_muted());
+            let image = Some(ImageRef { id, width, height });
+            let m = db::insert_message(&hub.db, channel_id, user_id, &content, hidden, image).await?;
+            db::mark_read(&hub.db, user_id, channel_id, m.id).await?;
+            hub.broadcast_visible(ServerMsg::MessageCreated(m), hidden, user_id).await;
+        }
+        ClientMsg::FetchImages { mut ids } => {
+            ids.sort_unstable();
+            ids.dedup();
+            ids.truncate(MAX_IMAGE_FETCH);
+            for id in ids {
+                reply(ServerMsg::Image { id, jpeg: db::image(&hub.db, &id).await? })?;
+            }
+        }
+        ClientMsg::FetchAvatars { mut user_ids } => {
+            user_ids.sort_unstable();
+            user_ids.dedup();
+            user_ids.truncate(MAX_AVATAR_FETCH);
+            for id in user_ids {
+                // Só de quem é membro (não serve para baixar dados de quem saiu)
+                if hub.member(id).await?.is_some() {
+                    reply(ServerMsg::Avatar { user_id: id, png: db::avatar(&hub.db, id).await? })?;
+                }
+            }
+        }
         ClientMsg::Hello { .. } | ClientMsg::Auth { .. } => {
             reply(err(ErrorCode::InvalidInput, "já autenticado"))?;
         }

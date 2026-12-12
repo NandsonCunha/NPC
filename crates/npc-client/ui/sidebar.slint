@@ -47,12 +47,21 @@ component ServerList inherits VerticalLayout {
                         : s.status == "connecting" ? Theme.warning : Theme.danger;
                 }
             }
-            if s.unread: Rectangle {
+            if s.unread && !s.mentioned: Rectangle {
                 y: (parent.height - self.height) / 2;
                 width: 8px;
                 height: 8px;
                 border-radius: 4px;
                 background: Theme.text;
+            }
+            // Menção: bolinha vermelha com @
+            if s.mentioned: Rectangle {
+                y: (parent.height - self.height) / 2;
+                width: 18px;
+                height: 18px;
+                border-radius: 9px;
+                background: Theme.danger;
+                Text { text: "@"; font-size: 11px; font-weight: 700; color: #ffffff; }
             }
         }
     }
@@ -114,6 +123,7 @@ component ChannelList inherits VerticalLayout {
         icon: @image-url("icons/hash.svg");
         has-icon: true;
         badge: c.unread;
+        mention: c.mentioned;
         active: c.id == AppState.current-channel;
         clicked => { AppState.open-channel(c.id); }
     }
@@ -142,6 +152,8 @@ component ChannelList inherits VerticalLayout {
                     y: (parent.height - self.height) / 2;
                     initials: p.initials;
                     tint: p.color;
+                    picture: p.picture;
+                    has-picture: p.has-picture;
                     size: 20px;
                     ring: p.speaking && !p.muted;
                 }

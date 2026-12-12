@@ -89,6 +89,12 @@ pub struct ServerConn {
     pub dirty: bool,
     /// Canais cujo histórico ainda é do cache: o primeiro `History` depois de conectar substitui.
     stale: HashSet<i64>,
+    /// Fotos de perfil já pedidas nesta conexão (para não pedir de novo).
+    avatars_requested: HashSet<[u8; 8]>,
+    /// Imagens do chat já pedidas nesta conexão. Mutex porque é pedido ao desenhar (`&self`).
+    images_requested: std::sync::Mutex<HashSet<[u8; 8]>>,
+    /// Imagens que o host já apagou (limite de espaço).
+    pub images_gone: HashSet<[u8; 8]>,
 }
 
 impl ServerConn {
@@ -115,6 +121,69 @@ impl ServerConn {
             voice_link: None,
             dirty: false,
             stale: HashSet::new(),
+            avatars_requested: HashSet::new(),
+            images_requested: Default::default(),
+            images_gone: HashSet::new(),
+        }
+    }
+
+    /// Pede ao host as imagens que ainda não estão neste PC (uma vez por conexão).
+    pub fn request_images(&self, ids: &[[u8; 8]]) {
+        let mut asked = self.images_requested.lock().unwrap();
+        let ids: Vec<[u8; 8]> = ids
+            .iter()
+            .filter(|id| !self.images_gone.contains(*id) && !crate::images::has(id) && asked.insert(**id))
+            .copied()
+            .collect();
+        for chunk in ids.chunks(npc_common::protocol::MAX_IMAGE_FETCH) {
+            if !self.send(ClientMsg::FetchImages { ids: chunk.to_vec() }) {
+                // Offline: pede de novo depois
+                for id in chunk {
+                    asked.remove(id);
+                }
+            }
+        }
+    }
+
+    /// A mensagem me menciona?
+    pub fn mentions_me(&self, m: &Message) -> bool {
+        self.me.as_ref().is_some_and(|me| {
+            m.author_id != me.id && m.content.as_deref().is_some_and(|c| crate::mentions::mentions(c, me.id))
+        })
+    }
+
+    /// Tem menção a mim ainda não lida neste canal?
+    pub fn mentioned(&self, channel: i64) -> bool {
+        let read = self.read.get(&channel).copied().unwrap_or(0);
+        self.messages.get(&channel).is_some_and(|v| v.iter().any(|m| m.id > read && self.mentions_me(m)))
+    }
+
+    pub fn any_mentioned(&self) -> bool {
+        self.channels.iter().filter(|c| c.kind == ChannelKind::Text).any(|c| self.mentioned(c.id))
+    }
+
+    /// Pede ao host as fotos de perfil que ainda não estão neste PC.
+    fn fetch_missing_avatars(&mut self) {
+        let mut ids = vec![];
+        for m in &self.members {
+            if let Some(a) = m.avatar
+                && !crate::avatars::has(&a)
+                && self.avatars_requested.insert(a)
+            {
+                ids.push(m.id);
+            }
+        }
+        for chunk in ids.chunks(npc_common::protocol::MAX_AVATAR_FETCH) {
+            self.send(ClientMsg::FetchAvatars { user_ids: chunk.to_vec() });
+        }
+    }
+
+    /// O host tem uma foto minha diferente da deste PC: manda a daqui (este PC manda).
+    fn sync_my_avatar(&self) {
+        let Some(me) = &self.me else { return };
+        let mine = crate::avatars::mine();
+        if me.avatar != mine.as_deref().map(npc_common::protocol::avatar_id) {
+            self.send(ClientMsg::SetAvatar { png: mine });
         }
     }
 
@@ -243,6 +312,10 @@ impl ServerConn {
                 self.messages.retain(|ch, _| self.channels.iter().any(|c| c.id == *ch));
                 self.stale = self.channels.iter().filter(|c| c.kind == ChannelKind::Text).map(|c| c.id).collect();
                 self.dirty = true;
+                self.avatars_requested.clear();
+                self.images_requested.lock().unwrap().clear();
+                self.fetch_missing_avatars();
+                self.sync_my_avatar();
                 Changed::all()
             }
             NetEvent::Disconnected(reason) => {
@@ -259,6 +332,7 @@ impl ServerConn {
                 Changed { server: true, ..Default::default() }
             }
             NetEvent::Msg(msg) => self.apply_msg(msg),
+            NetEvent::ImageReady(_) => Changed { messages: self.current_channel, ..Default::default() },
         }
     }
 
@@ -287,6 +361,10 @@ impl ServerConn {
             }
             ServerMsg::MessageDeleted { channel_id, message_id } => {
                 if let Some(v) = self.messages.get_mut(&channel_id) {
+                    // A imagem da mensagem apagada sai deste PC também
+                    if let Some(img) = v.iter().find(|m| m.id == message_id).and_then(|m| m.image) {
+                        crate::images::forget(&img.id);
+                    }
                     v.retain(|m| m.id != message_id);
                 }
                 Changed { server: true, channels: true, messages: Some(channel_id), ..Default::default() }
@@ -306,9 +384,23 @@ impl ServerConn {
                     Some(m) => *m = u,
                     None => self.members.push(u),
                 }
-                // Nome mudou: as mensagens mostram o nome novo
+                self.fetch_missing_avatars();
+                // Nome ou foto mudou: as mensagens mostram o novo
                 Changed { members: true, messages: self.current_channel, ..Default::default() }
             }
+            ServerMsg::Avatar { png: Some(png), .. } => {
+                if let Err(e) = crate::avatars::store(&png) {
+                    crate::errlog::note(format!("Foto de perfil recebida inválida: {e:#}"));
+                }
+                Changed { members: true, messages: self.current_channel, ..Default::default() }
+            }
+            ServerMsg::Avatar { png: None, .. } => Changed::default(),
+            ServerMsg::Image { id, jpeg: None } => {
+                self.images_gone.insert(id);
+                Changed { messages: self.current_channel, ..Default::default() }
+            }
+            // Com os bytes, a tarefa de rede guarda e avisa com `NetEvent::ImageReady`
+            ServerMsg::Image { jpeg: Some(_), .. } => Changed::default(),
             ServerMsg::VoiceStates(list) => {
                 self.voice = list;
                 Changed { channels: true, members: true, ..Default::default() }
@@ -426,6 +518,20 @@ pub struct VoicePrefs {
     /// Filtro de ruído desligado (o padrão é ligado).
     #[serde(default)]
     pub noise_filter_off: bool,
+    /// Aperte para falar ligado.
+    #[serde(default)]
+    pub push_to_talk: bool,
+    /// Atalho do aperte para falar (ex.: "Shift+V"); vazio = padrão.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub ptt_key: String,
+}
+
+impl VoicePrefs {
+    /// O atalho escolhido (ou o padrão, se nunca escolheu ou se o salvo for inválido).
+    pub fn ptt_hotkey(&self) -> crate::hotkey::Hotkey {
+        crate::hotkey::Hotkey::parse(&self.ptt_key)
+            .unwrap_or_else(|| crate::hotkey::Hotkey::parse(crate::hotkey::DEFAULT).expect("atalho padrão válido"))
+    }
 }
 
 impl VoicePrefs {
@@ -639,6 +745,7 @@ mod tests {
             created_at: 0,
             edited_at: None,
             hidden: false,
+            image: None,
         }
     }
 
@@ -653,6 +760,7 @@ mod tests {
             is_owner: id == 1,
             muted_until: None,
             roles: vec![],
+            avatar: None,
         };
         s.apply(NetEvent::Welcome(Box::new(Welcome {
             me: user(1, "Marina"),

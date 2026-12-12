@@ -10,7 +10,7 @@ import { ScreenView, MiniScreen, MySharePreview } from "screen.slint";
 import { LoginPage } from "login.slint";
 
 export { AppState, Theme }
-export { ServerItem, ChannelItem, MessageItem, MemberItem, VoiceParticipant, BanItem, RoleItem, InviteItem, ShareSource } from "components.slint";
+export { ServerItem, ChannelItem, MessageItem, MemberItem, VoiceParticipant, BanItem, RoleItem, InviteItem, ShareSource, MentionOption } from "components.slint";
 
 component TopBar inherits Rectangle {
     background: Theme.topbar;
@@ -47,6 +47,8 @@ component TopBar inherits Rectangle {
             Avatar {
                 initials: AppState.my-initials;
                 tint: AppState.my-color;
+                picture: AppState.my-picture;
+                has-picture: AppState.my-has-picture;
                 size: 36px;
                 status: AppState.my-status;
             }
@@ -417,8 +419,10 @@ component Dialog inherits Rectangle {
                 spacing: 12px;
                 Text { text: "Sair desta conta?"; font-size: Theme.font-large; font-weight: 700; color: Theme.text; }
                 Text {
-                    text: "A chave deste computador será apagada. Para voltar, entre com o mesmo usuário e senha (@" + AppState.my-username + ").";
-                    color: Theme.text-muted;
+                    text: AppState.my-backed-up
+                        ? "A chave deste computador será apagada. Para voltar, abra o arquivo do seu perfil (@" + AppState.my-username + ")."
+                        : "Você NÃO exportou o arquivo do seu perfil. Se sair agora, perde a conta @" + AppState.my-username + " para sempre: os servidores vão te ver como outra pessoa.";
+                    color: AppState.my-backed-up ? Theme.text-muted : Theme.danger;
                     wrap: word-wrap;
                     height: self.preferred-height;
                 }
@@ -426,7 +430,33 @@ component Dialog inherits Rectangle {
                     alignment: end;
                     spacing: 10px;
                     Button { text: "Cancelar"; clicked => { AppState.dialog = ""; } }
+                    if !AppState.my-backed-up: Button {
+                        text: "Exportar perfil antes";
+                        primary: true;
+                        clicked => { AppState.dialog = ""; AppState.export-profile(); }
+                    }
                     Button { text: "Sair da conta"; danger: true; clicked => { AppState.logout(); } }
+                }
+            }
+
+            if AppState.dialog == "backup-reminder": VerticalLayout {
+                spacing: 12px;
+                Text { text: "Exporte o arquivo do seu perfil"; font-size: Theme.font-large; font-weight: 700; color: Theme.text; wrap: word-wrap; height: self.preferred-height; }
+                Text {
+                    text: "Sua conta existe só neste computador. Exporte o arquivo do perfil (ele vai para a pasta que você escolher, como Downloads) e guarde uma cópia num pendrive ou na nuvem: é com ele e a sua senha que você entra em outro PC ou recupera a conta se este estragar.";
+                    color: Theme.text-muted;
+                    wrap: word-wrap;
+                    height: self.preferred-height;
+                }
+                HorizontalLayout {
+                    alignment: end;
+                    spacing: 10px;
+                    Button { text: "Depois"; clicked => { AppState.dialog = ""; } }
+                    Button {
+                        text: "Exportar agora";
+                        primary: true;
+                        clicked => { AppState.dialog = ""; AppState.export-profile(); }
+                    }
                 }
             }
 
@@ -523,6 +553,45 @@ export component AppWindow inherits Window {
         width: 308px;
         x: root.width - self.width - 16px;
         y: root.height - self.height - 16px - 160px - (mini-screen-shown ? 308px * 9 / 16 + 40px + 10px : 0px);
+    }
+
+    // Imagem do chat aberta grande (clique fora ou Esc fecha)
+    if AppState.viewer-open: Rectangle {
+        background: #000000d8;
+        TouchArea { clicked => { AppState.viewer-open = false; } }
+        FocusScope {
+            init => { self.focus(); }
+            key-pressed(e) => {
+                if e.text == Key.Escape { AppState.viewer-open = false; return accept; }
+                reject
+            }
+        }
+        // Cabe na janela sem distorcer (e nunca maior que o original)
+        property <float> sc: min(1, (root.width - 80px) / max(1px, AppState.viewer-w * 1px), (root.height - 140px) / max(1px, AppState.viewer-h * 1px));
+        Image {
+            width: AppState.viewer-w * sc * 1px;
+            height: AppState.viewer-h * sc * 1px;
+            x: (parent.width - self.width) / 2;
+            y: (parent.height - self.height - 60px) / 2;
+            source: AppState.viewer-image;
+            image-fit: contain;
+            // Clicar na imagem não fecha
+            TouchArea { }
+        }
+        HorizontalLayout {
+            y: parent.height - 64px;
+            height: 40px;
+            alignment: center;
+            spacing: 10px;
+            Button {
+                text: "Salvar imagem...";
+                clicked => { AppState.save-image(); }
+            }
+            Button {
+                text: "Fechar";
+                clicked => { AppState.viewer-open = false; }
+            }
+        }
     }
 
         if AppState.toast != "": Rectangle {

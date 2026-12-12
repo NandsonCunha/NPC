@@ -32,7 +32,7 @@ Alternativa privada ao Discord, feita para rodar **leve**, ao lado de jogos, num
 | D14 | Compartilhamento de tela (futuro) | Mesma conexão P2P da voz. **H.264 com encoder de hardware** (VAAPI/NVENC/QSV, incluindo GPUs **integradas**), codificado uma vez e enviado a cada espectador. Captura via PipeWire (Wayland) ou X11. Padrão 720p30 / ~1,5 Mbps, até ~4 espectadores. Sem encoder de hardware: fallback para 720p15 em software. | 🟡 |
 | D13 | Biblioteca de voz P2P | **`str0m`** (WebRTC nativo em Rust, sem navegador): ICE + DTLS-SRTP. O host também faz o papel de servidor STUN. | 🟡 |
 | D9 | Arquivos e imagens | Salvos no **disco** do host (pasta `uploads/`), e o banco guarda só o caminho e os metadados. Limite de tamanho, imagens convertidas para WebP. Texto: ~300 bytes por mensagem. | 🟡 |
-| D10 | Identidade | **Ed25519 calculado a partir de usuário + senha**: `Argon2id(senha, salt = SHA-256("npc-login-v1" ‖ usuário))`, 64 MiB, 3 passadas (~0,27 s). Senha: mínimo 10 caracteres, com letra, número e símbolo, sem conter o usuário. Sem frase nem arquivo de backup: o login é o backup. Login no host por desafio assinado. | ✅ |
+| D10 | Identidade | **Chave Ed25519 sorteada** ao criar a conta (o usuário é só um apelido local). Criar conta pede usuário + senha; o **arquivo de perfil** `.npc` (trancado com a senha) é criado na hora e exportado para Downloads pelo botão "Exportar" (`Argon2id(senha, sal sorteado)`, 64 MiB, 3 passadas + ChaCha20-Poly1305), com nome, cor, bio e os servidores dos outros. Senha: mínimo 10 caracteres, com letra, número e símbolo. Login no host por desafio assinado. Decisão de 2026-12-11 (antes: chave calculada de usuário + senha, ver Q1). | ✅ |
 | D11 | Alcançabilidade do host | IPv6 direto → abertura automática de porta (UPnP/NAT-PMP) → redirecionamento manual → (futuro) hole punching | 🟡 |
 | D12 | Segurança da conexão | Certificado autoassinado do host, com **fingerprint SHA-256 embutido no convite** (sem precisar de domínio nem CA). A assinatura de login inclui esse fingerprint, para não poder ser reaproveitada em outro host. | ✅ |
 
@@ -65,7 +65,7 @@ Alternativa privada ao Discord, feita para rodar **leve**, ao lado de jogos, num
 ### D10 — Identidade sem servidor central
 - Na primeira execução, o app gera um par de chaves. A chave pública é a "conta".
 - Ao entrar num servidor, o cliente prova que tem a chave (desafio assinado). Não há senha para vazar.
-- **Recuperação:** entrar com o mesmo usuário e senha em qualquer PC recria a mesma chave. Trocar a senha = outra conta. *(A ideia das 12 palavras foi descartada: ninguém guardaria.)*
+- **Recuperação:** só pelo arquivo de perfil. O app avisa para salvar o arquivo (aviso ao entrar, no Perfil e ao sair da conta) até a cópia ser feita. Perdeu o PC sem o arquivo = perdeu a conta. *(As 12 palavras foram descartadas: ninguém guardaria. Usuário + senha foi descartado porque qualquer membro podia testar senhas a partir da chave pública.)*
 - Nome e avatar são enviados para cada servidor em que o usuário entra.
 
 ### D11 — Como os amigos alcançam o host
@@ -168,7 +168,7 @@ Baseada no layout de referência (2026-11-30, `docs/design/`): barra superior (l
 | Início: lista de servidores, criar e entrar com convite | ✅ mock |
 | Servidor: canais de texto e voz, chat, membros, opções | ✅ mock |
 | Call: tiles 2×2, quem está falando, mutar, ensurdecer, tela, sair | ✅ mock (voz simulada) |
-| Login (usuário + senha) e Perfil: nome, bio, status, cor, conta (@usuário, fingerprint, sair da conta), tema, opções de voz | ✅ |
+| Entrada (criar conta ou abrir arquivo de perfil) e Perfil: nome, bio, status, cor, conta (@usuário, fingerprint, sair da conta), tema, opções de voz | ✅ |
 | Diálogos: criar servidor, entrar com convite | ✅ mock |
 
 - **Temas:** Sistema / Escuro (**Tokyo Night**) / Claro (**Tokyo Night Day**). As cores ficam em `crates/npc-client/ui/theme.slint`.
@@ -199,9 +199,9 @@ cargo build --release -p npc-host
 > Prioridade: **P0** = MVP · **P1** = logo depois · **P2** = futuro
 
 ### Identidade
-- [x] P0: gerar identidade local (par de chaves) no primeiro login (a partir de usuário + senha)
+- [x] P0: gerar identidade local (par de chaves sorteado) ao criar a conta
 - [x] P0: perfil (nome de exibição, cor, bio, status) · avatar com foto ainda não
-- [x] P0: login por usuário + senha (recupera a conta em qualquer PC)
+- [x] P0: arquivo de perfil com senha (leva a conta para outro PC)
 - [ ] P1: status (online, ausente, não perturbe, invisível)
 - [ ] P2: status personalizado e apelido por servidor
 
@@ -321,7 +321,9 @@ cargo build --release -p npc-host
 ### Q1 — Modelo de conta: chave derivada da senha × conta por servidor
 **Status:** adiado (decidir antes de distribuir o NPC para amigos; o mais tardar no M5).
 
-**Hoje (D10):** a chave privada é calculada a partir de usuário + senha (Argon2id). A chave pública correspondente fica visível para todos os membros dos servidores em que a pessoa entra.
+**✅ Decidido em 2026-12-11:** chave sorteada + arquivo de perfil trancado com senha (opção D, ver D10). O texto abaixo é o histórico da discussão.
+
+**Antes (D10 antigo):** a chave privada era calculada a partir de usuário + senha (Argon2id). A chave pública correspondente fica visível para todos os membros dos servidores em que a pessoa entra.
 
 **O problema:** qualquer membro pode copiar a chave pública e testar senhas *offline*, sem limite de tentativas, até achar a que gera a mesma chave. A defesa atual é só a senha forte + o Argon2 lento (~0,27 s e 64 MiB por tentativa). Senhas fracas cairiam.
 
@@ -384,3 +386,5 @@ cargo build --release -p npc-host
 | 2026-12-06 | Correções do teste do v0.2.1, **protocolo v5**. Windows: captura pelo **Windows Graphics Capture** (jogos em tela cheia e janelas de jogos; cada compartilhamento abre e fecha a sua sessão). Tela parada reenvia o último quadro (quem começa a assistir vê na hora). **Quem está assistindo** aparece no quadrado da call (👁 e quantos), na tela aberta e na minha prévia. **Prévia da minha tela** no meu quadrado da call ou numa janelinha (esconder/parar). **Avisos de erro** em vermelho no alto + `npc-erros.log`. Erro de conexão mostra o endereço tentado. Dois servidores no mesmo PC: o segundo não pega mais a mesma porta só em IPv4. |
 | 2026-12-12 | Correções do teste do v0.2.2 e da revisão do código (primeira vez compilando e testando **no Windows de verdade**). **P14/P15**: captura do Windows trocada por **DXGI Desktop Duplication própria**: sem a borda amarela em nenhum Windows; a imagem é reduzida para 720p e convertida para NV12 **na placa de vídeo** (Video Processor do D3D11) e só ela vem para a memória, por um rodízio de 3 texturas (a CPU nunca espera a placa); recria a duplicação quando o jogo entra/sai de tela cheia (`ACCESS_LOST`); janela = recorte da área dela na tela (mostra o que estiver na frente); a WGC fica de plano B se o DXGI não abrir. O cursor do mouse não aparece. **P16**: a escolha de tela descartava todas as janelas quando o Windows dava erro ao consultar tamanho/minimizada; agora mostra mesmo assim e anota no `npc-erros.log` quantas janelas viu e por que descartou cada uma. **P17**: só erro que derruba o microfone/alto-falante vira aviso na tela; engasgos e troca de aparelho vão só para o log. **Permissões**: quem é expulso/banido volta sem os cargos de antes; silenciado que edita uma mensagem antiga não burla mais o silêncio (a edição fica oculta e a mensagem some para os outros); apagar mensagem oculta não avisa quem nunca a viu; comandos de quem acabou de ser removido são ignorados. **Banco**: migrações com quebra de linha diferente (CRLF do build do Windows × LF) não impedem mais o servidor de ligar; `.gitattributes` fixa LF nos `.sql`. 62 testes. |
 | 2026-12-12 | **Limite de 10 servidores hospedados por PC** (`MAX_HOSTED`, ao criar e ao restaurar backup; entrar em servidores dos outros continua sem limite). Medido: parado, 1 servidor = 13 MB no processo, 10 = 18 MB (~0,5 MB cada); a partir de ~20 acabavam as portas 7777–7796 com erro técnico, agora a mensagem explica. Limpeza: removidos `Changed::merge` e `Hub::online_count` (sem uso) e a dependência `dirs` do app; comentários "só o dono" atualizados para as permissões de cargo; checklist de funcionalidades marcado com o que já existe. Exemplo `many_hosts` para medir. |
+| 2026-12-12 | **Protocolo v6.** Arquivo do perfil com extensão **`.npc`**. Modo claro trocado por uma paleta mais suave (inspirada no Catppuccin Latte). **Aperte para falar** (Windows): atalho padrão **Shift+V**, trocável no Perfil (tecla, combinação com Shift/Ctrl/Alt ou botões laterais do mouse); lido pelo sistema, funciona com o jogo em foco. **Foto de perfil**: PNG de até 48 KB (o app recorta o centro e reduz para 96×96), guardada no host (migração `0005_avatar`); a lista de membros leva só um identificador (8 bytes do SHA-256) e o app baixa cada foto uma vez (`FetchAvatars`), guardando em `avatars/`. A foto deste PC manda: ao conectar, se o host tiver outra, o app manda a daqui. A foto vai junto no arquivo do perfil. **Menções**: `@Nome` vira `<@id>` no texto (nome pode repetir/mudar), sugestões ao digitar `@`, mensagem que me menciona fica destacada e o canal/servidor ganham um "@" vermelho (mesmo silenciado). **Notificações**: só de menções (as outras mensagens só marcam como não lidas); com o app em outra janela, notificação do Windows (registro do nome/ícone em `HKCU\...\AppUserModelId\NPC.App`, sem administrador) ou `notify-send` no Linux; com o app na frente em outro canal, aviso dentro do app; "Não perturbe" não avisa. **Imagens no chat** (pensado para host em PC fraco): quem envia reduz para no máximo 1280 px e grava JPEG de até 220 KB; o host só confere o começo do arquivo e o tamanho e guarda (sem abrir a imagem), no máximo 300 MB, apagando as mais antigas (a mensagem fica, com "imagem apagada"); 3 imagens de uma vez e depois uma a cada 5 s por pessoa; apagar a mensagem apaga a imagem. O app baixa só as imagens do canal aberto (até 20 por pedido), guarda com miniatura em `images/` (até 500 MB) e abre grande com "Salvar imagem". Migração `0006_images`. Mensagens privadas/amigos ficaram para depois. |
+| 2026-12-11 | 🔄 **Conta = chave sorteada + arquivo de perfil** (decisão do dono; ninguém usa o app ainda, contas antigas não migram). **Criar conta pede usuário + senha**: o app sorteia a chave, calcula a chave do arquivo com a senha (Argon2id, sal sorteado) e já grava o arquivo `perfil-<usuário>.npc` na pasta do app; a chave do arquivo fica no `identity.key` (junto da semente, sem perda de segurança), então o arquivo é regerado atualizado sem pedir a senha. Perfil → Conta → **Exportar arquivo do perfil** abre o "Salvar como" em **Downloads** (leva nome, cor, bio e servidores dos outros; os hospedados ficam de fora). "Abrir perfil" lê o `.npc` com a senha. Aviso para exportar ao abrir o app, no Perfil e ao sair da conta, até ser feito (`backup=1`). Criptografia ChaCha20-Poly1305 do `ring` (já vinha com o rustls); limites nos parâmetros do Argon2 lidos do arquivo. **Visual mais escuro** (superfícies quase pretas, destaques do Tokyo Night) e tema escuro como padrão. |

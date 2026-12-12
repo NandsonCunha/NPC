@@ -7,6 +7,7 @@ export struct ServerItem {
     color: color,
     online: int,
     unread: bool,
+    mentioned: bool,         // alguém me mencionou (não lido)
     status: string,          // online | connecting | offline | failed
     icon: image,             // ícone do servidor (se tiver)
     has-icon: bool,
@@ -41,6 +42,7 @@ export struct ChannelItem {
     name: string,
     kind: string,      // "text" | "voice"
     unread: int,
+    mentioned: bool,   // alguém me mencionou aqui (não lido)
     connected: int,    // pessoas na sala de voz
 }
 
@@ -57,6 +59,23 @@ export struct MessageItem {
     can-edit: bool,    // minha mensagem
     can-delete: bool,  // minha, ou sou o dono do servidor
     hidden: bool,      // escrita silenciada: só admins veem (mostrado só para os admins)
+    picture: image,    // foto de perfil (se tiver)
+    has-picture: bool,
+    mentions-me: bool, // a mensagem me menciona (fica destacada)
+    image-state: string, // "" sem imagem | loading | ok | gone (o host já apagou)
+    image: image,      // miniatura
+    image-w: int,      // tamanho original (para reservar o espaço)
+    image-h: int,
+    image-key: string, // identificador (para abrir grande)
+}
+
+// Sugestão ao digitar @ no chat
+export struct MentionOption {
+    name: string,
+    initials: string,
+    color: color,
+    picture: image,
+    has-picture: bool,
 }
 
 export struct MemberItem {
@@ -75,6 +94,8 @@ export struct MemberItem {
     role-flags: [bool],  // tem cada cargo de AppState.roles (mesma ordem)
     role-color: color,
     muted: bool,         // silenciada agora (só os admins sabem)
+    picture: image,      // foto de perfil (se tiver)
+    has-picture: bool,
 }
 
 export struct BanItem {
@@ -99,6 +120,8 @@ export struct VoiceParticipant {
     sharing: bool,       // compartilhando a tela
     viewers: string,     // quem está assistindo a tela dele ("Ana, Lucas")
     viewer-count: int,
+    picture: image,      // foto de perfil (se tiver)
+    has-picture: bool,
 }
 
 // Controle deslizante de volume (0 a 2 = 0% a 200%)
@@ -217,6 +240,7 @@ export component NavItem inherits Rectangle {
     in property <bool> active: false;
     in property <bool> danger: false;
     in property <int> badge: 0;
+    in property <bool> mention: false;      // badge "@" (alguém me mencionou)
     in property <length> font-size: Theme.font-base;
     callback clicked();
 
@@ -244,19 +268,19 @@ export component NavItem inherits Rectangle {
             text: label;
             vertical-alignment: center;
             font-size: font-size;
-            font-weight: active || badge > 0 ? 600 : 400;
+            font-weight: active || badge > 0 || mention ? 600 : 400;
             color: danger ? Theme.danger : (active ? Theme.teal : (badge > 0 ? Theme.text : Theme.text-muted));
             overflow: elide;
             horizontal-stretch: 1;
         }
-        if badge > 0: Rectangle {
+        if badge > 0 || mention: Rectangle {
             y: (parent.height - self.height) / 2;
             height: 18px;
             width: max(18px, badge-text.preferred-width + 10px);
             border-radius: 9px;
             background: Theme.danger;
             badge-text := Text {
-                text: badge > 99 ? "99+" : badge;
+                text: mention ? "@" : badge > 99 ? "99+" : badge;
                 font-size: 11px;
                 font-weight: 700;
                 color: #ffffff;
@@ -360,6 +384,7 @@ export component Field inherits Rectangle {
     in property <string> font-family;
     in property <bool> password: false;
     callback accepted(string);
+    callback edited(string);
 
     height: 42px;
     border-radius: Theme.radius;
@@ -369,6 +394,7 @@ export component Field inherits Rectangle {
 
     public function focus-input() { input.focus(); }
     public function copy-all() { input.select-all(); input.copy(); input.clear-selection(); }
+    public function cursor-to-end() { input.set-selection-offsets(input.text.character-count * 4, input.text.character-count * 4); }
 
     // Área recortada: texto maior que o campo rola para acompanhar o cursor
     Rectangle {
@@ -397,6 +423,7 @@ export component Field inherits Rectangle {
             input-type: root.password ? InputType.password : InputType.text;
             single-line: true;
             accepted => { root.accepted(self.text); }
+            edited => { root.edited(self.text); }
         }
     }
     if input.text == "": Text {

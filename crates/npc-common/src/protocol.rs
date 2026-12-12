@@ -16,7 +16,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::identity::PublicKey;
 
-pub const PROTOCOL_VERSION: u16 = 5;
+pub const PROTOCOL_VERSION: u16 = 6;
 pub const ALPN: &[u8] = b"npc/1";
 
 /// Porta padrão do host.
@@ -28,6 +28,37 @@ pub const MAX_NAME_CHARS: usize = 32;
 pub const MAX_HISTORY_PAGE: u32 = 100;
 /// Ícone do servidor: PNG de até 64 KB (o app reduz para 128×128).
 pub const MAX_ICON_BYTES: usize = 64 * 1024;
+/// Foto de perfil: PNG de até 48 KB (o app reduz para 96×96).
+pub const MAX_AVATAR_BYTES: usize = 48 * 1024;
+/// Fotos pedidas de uma vez (`FetchAvatars`).
+pub const MAX_AVATAR_FETCH: usize = 100;
+/// Imagem no chat: JPEG de até 220 KB, com no máximo 1280 px de lado. Quem envia comprime;
+/// o host só confere o tamanho e guarda (não processa imagem nenhuma).
+pub const MAX_IMAGE_BYTES: usize = 220 * 1024;
+pub const MAX_IMAGE_SIDE: u16 = 1280;
+/// Imagens pedidas de uma vez (`FetchImages`).
+pub const MAX_IMAGE_FETCH: usize = 20;
+
+/// Identificador de uma imagem do chat (8 primeiros bytes do SHA-256 do JPEG).
+pub fn image_id(jpeg: &[u8]) -> [u8; 8] {
+    avatar_id(jpeg)
+}
+
+/// Imagem anexada a uma mensagem. Os bytes vêm com `FetchImages`.
+#[derive(Serialize, Deserialize, Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ImageRef {
+    pub id: [u8; 8],
+    pub width: u16,
+    pub height: u16,
+}
+
+/// Identificador de uma foto de perfil: os 8 primeiros bytes do SHA-256 do PNG.
+/// Vai junto com cada membro; o app só baixa a foto se ainda não tiver esse identificador.
+pub fn avatar_id(png: &[u8]) -> [u8; 8] {
+    use sha2::{Digest, Sha256};
+    let h = Sha256::digest(png);
+    h[..8].try_into().expect("8 bytes")
+}
 pub const MAX_DESCRIPTION_CHARS: usize = 200;
 pub const MAX_CHANNELS: usize = 50;
 pub const MAX_ROLES: usize = 20;
@@ -86,6 +117,8 @@ pub struct User {
     pub muted_until: Option<i64>,
     /// Cargos (ids de `ServerInfo::roles`).
     pub roles: Vec<i64>,
+    /// Foto de perfil (identificador; os bytes vêm com `FetchAvatars`). `None` = iniciais.
+    pub avatar: Option<[u8; 8]>,
 }
 
 #[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Default)]
@@ -167,6 +200,8 @@ pub struct Message {
     pub edited_at: Option<i64>,
     /// Escrita enquanto o autor estava silenciado: só ele e os admins recebem.
     pub hidden: bool,
+    /// Imagem anexada (o texto pode ser vazio).
+    pub image: Option<ImageRef>,
 }
 
 #[derive(Serialize, Deserialize, Debug, Clone, PartialEq)]
@@ -479,6 +514,27 @@ pub enum ClientMsg {
         user_id: Option<i64>,
     },
     Ping,
+    /// Minha foto de perfil: PNG (até `MAX_AVATAR_BYTES`) ou `None` para tirar.
+    SetAvatar {
+        png: Option<Vec<u8>>,
+    },
+    /// Pede as fotos de vários membros de uma vez (até `MAX_AVATAR_FETCH`). Resposta: um
+    /// `Avatar` para cada.
+    FetchAvatars {
+        user_ids: Vec<i64>,
+    },
+    /// Mensagem com imagem (JPEG já comprimido por quem envia). `content` pode ser vazio.
+    SendImage {
+        channel_id: i64,
+        content: String,
+        jpeg: Vec<u8>,
+        width: u16,
+        height: u16,
+    },
+    /// Pede várias imagens do chat (até `MAX_IMAGE_FETCH`). Resposta: um `Image` para cada.
+    FetchImages {
+        ids: Vec<[u8; 8]>,
+    },
 }
 
 /// Host → cliente
@@ -533,6 +589,16 @@ pub enum ServerMsg {
     /// Para quem compartilha: alguém começou a assistir, mande um quadro completo.
     KeyframeNeeded,
     Pong,
+    /// Foto de perfil de um membro (resposta a `FetchAvatars`).
+    Avatar {
+        user_id: i64,
+        png: Option<Vec<u8>>,
+    },
+    /// Imagem do chat (resposta a `FetchImages`). `None` = o host já apagou (limite de espaço).
+    Image {
+        id: [u8; 8],
+        jpeg: Option<Vec<u8>>,
+    },
 }
 
 /// Erro devolvido pelo host, para o cliente poder reagir pelo código.
@@ -556,6 +622,7 @@ mod perm_tests {
             is_owner: owner,
             muted_until: None,
             roles,
+            avatar: None,
         }
     }
 

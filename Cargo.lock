@@ -3617,12 +3617,13 @@ dependencies = [
 
 [[package]]
 name = "npc-client"
-version = "0.2.3"
+version = "0.3.0"
 dependencies = [
  "anyhow",
  "bytes",
  "chrono",
  "cpal",
+ "dirs",
  "getrandom 0.2.17",
  "hex",
  "image",
@@ -3645,7 +3646,7 @@ dependencies = [
 
 [[package]]
 name = "npc-common"
-version = "0.2.3"
+version = "0.3.0"
 dependencies = [
  "anyhow",
  "argon2",
@@ -3656,6 +3657,7 @@ dependencies = [
  "postcard",
  "quinn",
  "rcgen",
+ "ring",
  "rustls",
  "serde",
  "sha2",
@@ -3668,7 +3670,7 @@ dependencies = [
 
 [[package]]
 name = "npc-host"
-version = "0.2.3"
+version = "0.3.0"
 dependencies = [
  "anyhow",
  "bytes",

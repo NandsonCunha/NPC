@@ -12,7 +12,7 @@ e **sem servidor central**: cada servidor roda no computador de quem o criou.
 | Marco | Status |
 |---|---|
 | M0 · Interface (dados de exemplo) | ✅ |
-| M1 · Identidade (Ed25519 a partir de usuário + senha) | ✅ |
+| M1 · Identidade (chave Ed25519 sorteada + arquivo de perfil com senha) | ✅ |
 | M2 · Host (QUIC + SQLite) | ✅ |
 | M3 · Cliente conversando com o host | ✅ |
 | M4 · Criar servidor e convidar pelo app, editar/apagar, cache | ✅ |
@@ -28,7 +28,7 @@ NPC/
 ├── crates/
 │   ├── npc-common/         código compartilhado
 │   │   └── src/
-│   │       ├── identity.rs     chave a partir de usuário + senha (Argon2id)
+│   │       ├── identity.rs     chave sorteada e arquivo de perfil (Argon2id + ChaCha20-Poly1305)
 │   │       ├── protocol.rs     mensagens cliente ↔ host
 │   │       ├── net.rs          QUIC/TLS, convite npc://, frames
 │   │       └── client.rs       conexão + login por assinatura
@@ -146,7 +146,7 @@ NPC_DEMO=server,voice,light cargo run -p npc-client   # abre direto num estado
 
 | Arquivo | O que é |
 |---|---|
-| `~/.local/share/npc/identity.key` | Sua chave neste PC (permissão 600). Apagar = "sair da conta"; para voltar, entre com o mesmo usuário e senha. |
+| `~/.local/share/npc/identity.key` | Sua chave neste PC (permissão 600). Apagar = "sair da conta"; para voltar, abra o arquivo de perfil (`.npc`) que você salvou. |
 | `~/.local/share/npc/profile.conf` | Nome, bio, status e cor |
 | `~/.local/share/npc/servers-<usuário>.json` | Servidores em que você entrou (o app reconecta sozinho) |
 | `~/.local/share/npc/hosts/<id>/` | Servidores que você criou pelo app (banco, certificado e chave do host) |

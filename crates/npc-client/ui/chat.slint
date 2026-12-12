@@ -9,7 +9,7 @@ export component ChatView inherits Rectangle {
 
     // Enviar, ou salvar a edição
     function submit() {
-        if input.text == "" { return; }
+        if input.text == "" && !(AppState.has-attachment && AppState.editing-id < 0) { return; }
         if AppState.editing-id >= 0 {
             AppState.edit-message(AppState.editing-id, input.text);
             AppState.editing-id = -1;
@@ -17,6 +17,7 @@ export component ChatView inherits Rectangle {
             AppState.send-message(input.text);
         }
         input.text = "";
+        AppState.composer-edited("");
     }
 
     VerticalLayout {
@@ -92,7 +93,7 @@ export component ChatView inherits Rectangle {
 
                     if !m.mine: Rectangle {
                         width: 36px;
-                        if !m.grouped: Avatar { y: 0; initials: m.initials; tint: m.color; size: 36px; }
+                        if !m.grouped: Avatar { y: 0; initials: m.initials; tint: m.color; size: 36px; picture: m.picture; has-picture: m.has-picture; }
                     }
 
                     col := VerticalLayout {
@@ -109,16 +110,54 @@ export component ChatView inherits Rectangle {
                             alignment: m.mine ? end : start;
                             Rectangle {
                                 border-radius: 12px;
-                                background: m.mine ? Theme.bubble-mine : Theme.bubble-other;
-                                HorizontalLayout {
-                                    padding-left: 12px;
-                                    padding-right: 12px;
-                                    padding-top: 8px;
-                                    padding-bottom: 8px;
-                                    Text {
+                                background: m.mentions-me ? Theme.warning.with-alpha(Theme.dark ? 0.16 : 0.22)
+                                    : m.mine ? Theme.bubble-mine : Theme.bubble-other;
+                                // Menção a mim: contorno amarelo
+                                border-width: m.mentions-me ? 1px : 0;
+                                border-color: Theme.warning;
+                                VerticalLayout {
+                                    // Só imagem: borda fininha em volta dela
+                                    padding-left: m.text == "" ? 4px : 12px;
+                                    padding-right: m.text == "" ? 4px : 12px;
+                                    padding-top: m.image-state != "" ? 4px : 8px;
+                                    padding-bottom: m.text == "" ? 4px : 8px;
+                                    spacing: 6px;
+                                    if m.image-state != "": Rectangle {
+                                        // Cabe em 340×280 sem distorcer (e nunca maior que o original)
+                                        property <float> sc: min(1, 340 / max(1, m.image-w), 280 / max(1, m.image-h));
+                                        width: m.image-state == "gone" ? 240px : max(60px, m.image-w * sc * 1px);
+                                        height: m.image-state == "gone" ? 44px : max(40px, m.image-h * sc * 1px);
+                                        border-radius: 8px;
+                                        clip: true;
+                                        background: Theme.elevated;
+                                        if m.image-state == "ok": Image {
+                                            width: parent.width;
+                                            height: parent.height;
+                                            source: m.image;
+                                            image-fit: cover;
+                                        }
+                                        if m.image-state == "loading": Text {
+                                            text: "Carregando imagem...";
+                                            color: Theme.text-faint;
+                                            font-size: Theme.font-small;
+                                        }
+                                        if m.image-state == "gone": Text {
+                                            text: "Imagem apagada (limite de espaço do servidor)";
+                                            color: Theme.text-faint;
+                                            font-size: Theme.font-small;
+                                            wrap: word-wrap;
+                                            horizontal-alignment: center;
+                                            width: parent.width - 16px;
+                                        }
+                                        if m.image-state == "ok": TouchArea {
+                                            mouse-cursor: pointer;
+                                            clicked => { AppState.open-image(m.image-key); }
+                                        }
+                                    }
+                                    if m.text != "": Text {
                                         text: m.text;
                                         wrap: word-wrap;
-                                        color: m.mine ? Theme.bubble-mine-text : Theme.text;
+                                        color: m.mine && !m.mentions-me ? Theme.bubble-mine-text : Theme.text;
                                         font-size: Theme.font-base;
                                     }
                                 }
@@ -148,6 +187,7 @@ export component ChatView inherits Rectangle {
                                 AppState.editing-id = m.id;
                                 input.text = m.text;
                                 input.focus-input();
+                                input.cursor-to-end();
                             }
                         }
                         if m.can-delete: IconButton {
@@ -193,15 +233,122 @@ export component ChatView inherits Rectangle {
             }
         }
 
+        // Sugestões ao digitar @
+        if AppState.mention-options.length > 0: HorizontalLayout {
+            padding-left: 16px;
+            padding-right: 16px;
+            padding-top: 6px;
+            Rectangle {
+                border-radius: 10px;
+                background: Theme.panel;
+                border-width: 1px;
+                border-color: Theme.border;
+                VerticalLayout {
+                    padding: 4px;
+                    Text {
+                        text: "MENCIONAR";
+                        font-size: 11px;
+                        font-weight: 700;
+                        color: Theme.text-faint;
+                        height: 22px;
+                        vertical-alignment: center;
+                        x: 8px;
+                    }
+                    for o in AppState.mention-options: Rectangle {
+                        height: 34px;
+                        border-radius: 6px;
+                        background: opt-ta.has-hover ? Theme.hover : transparent;
+                        HorizontalLayout {
+                            padding-left: 8px;
+                            spacing: 10px;
+                            Avatar {
+                                y: (parent.height - self.height) / 2;
+                                size: 24px;
+                                initials: o.initials;
+                                tint: o.color;
+                                picture: o.picture;
+                                has-picture: o.has-picture;
+                            }
+                            Text { text: o.name; color: Theme.text; vertical-alignment: center; overflow: elide; }
+                        }
+                        opt-ta := TouchArea {
+                            mouse-cursor: pointer;
+                            clicked => {
+                                input.text = AppState.pick-mention(input.text, o.name);
+                                AppState.composer-edited(input.text);
+                                input.focus-input();
+                                input.cursor-to-end();
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        // Imagem escolhida para enviar
+        if (AppState.has-attachment || AppState.attachment-busy) && AppState.editing-id < 0: HorizontalLayout {
+            padding-left: 16px;
+            padding-right: 16px;
+            padding-top: 6px;
+            Rectangle {
+                height: 72px;
+                border-radius: 10px;
+                background: Theme.panel;
+                HorizontalLayout {
+                    padding: 8px;
+                    spacing: 12px;
+                    Rectangle {
+                        width: 56px;
+                        border-radius: 6px;
+                        clip: true;
+                        background: Theme.elevated;
+                        if AppState.has-attachment: Image {
+                            width: parent.width;
+                            height: parent.height;
+                            source: AppState.attachment;
+                            image-fit: cover;
+                        }
+                    }
+                    VerticalLayout {
+                        alignment: center;
+                        horizontal-stretch: 1;
+                        spacing: 2px;
+                        Text {
+                            text: AppState.attachment-busy ? "Preparando a imagem..." : "Imagem para enviar · Enter manda";
+                            color: Theme.text;
+                            font-weight: 600;
+                        }
+                        Text { text: AppState.attachment-info; color: Theme.text-faint; font-size: Theme.font-small; }
+                    }
+                    if AppState.has-attachment: IconButton {
+                        y: (parent.height - self.height) / 2;
+                        size: 32px;
+                        icon: @image-url("icons/x.svg");
+                        tooltip: "Tirar imagem";
+                        clicked => { AppState.clear-attachment(); }
+                    }
+                }
+            }
+        }
+
         // Campo "chat"
         HorizontalLayout {
             padding: 16px;
             padding-top: 8px;
             spacing: 10px;
+            if AppState.editing-id < 0: IconButton {
+                y: (parent.height - self.height) / 2;
+                size: 46px;
+                icon: @image-url("icons/image.svg");
+                tooltip: "Enviar imagem";
+                clicked => { AppState.pick-image(); }
+            }
             input := Field {
                 height: 46px;
-                placeholder: AppState.editing-id >= 0 ? "Texto da mensagem" : "Conversar em #" + AppState.channel-name;
+                placeholder: AppState.editing-id >= 0 ? "Texto da mensagem"
+                    : AppState.has-attachment ? "Legenda (opcional)" : "Conversar em #" + AppState.channel-name + " · @ para mencionar";
                 accepted(t) => { root.submit(); }
+                edited(t) => { AppState.composer-edited(t); }
             }
             IconButton {
                 y: (parent.height - self.height) / 2;

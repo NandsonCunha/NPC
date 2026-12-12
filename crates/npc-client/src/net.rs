@@ -29,6 +29,8 @@ pub enum NetEvent {
     Connecting,
     Welcome(Box<Welcome>),
     Msg(ServerMsg),
+    /// Uma imagem do chat chegou e já está guardada neste PC.
+    ImageReady([u8; 8]),
     /// A conexão caiu; vai tentar de novo sozinho.
     Disconnected(String),
     /// Primeira entrada (convite) falhou; não tenta de novo.
@@ -219,6 +221,15 @@ async fn run(
                 // Devolve `Some(motivo)` se fomos tirados do servidor (não adianta reconectar).
                 let mut reader = tokio::spawn(async move {
                     while let Ok(Some(m)) = read_frame::<ServerMsg>(&mut recv).await {
+                        // Imagem do chat: guarda e faz a miniatura fora da interface
+                        if let ServerMsg::Image { id: img, jpeg: Some(jpeg) } = m {
+                            let emit_i = emit_r.clone();
+                            tokio::task::spawn_blocking(move || match crate::images::store(&jpeg) {
+                                Ok(_) => emit_i(id, NetEvent::ImageReady(img)),
+                                Err(e) => crate::errlog::note(format!("Imagem recebida inválida: {e:#}")),
+                            });
+                            continue;
+                        }
                         let removed = removed_reason(&m);
                         emit_r(id, NetEvent::Msg(m));
                         if removed.is_some() {

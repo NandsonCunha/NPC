@@ -6,7 +6,9 @@ use std::time::Duration;
 
 use anyhow::{Context, Result};
 use npc_common::PublicKey;
-use npc_common::protocol::{Channel, ChannelKind, InviteInfo, Message, ReadState, Role, ServerInfo};
+use npc_common::protocol::{
+    Channel, ChannelKind, ImageRef, InviteInfo, MAX_IMAGE_SIDE, Message, ReadState, Role, ServerInfo,
+};
 use sqlx::sqlite::{SqliteConnectOptions, SqliteJournalMode, SqlitePoolOptions, SqliteRow, SqliteSynchronous};
 use sqlx::{Row, SqlitePool};
 
@@ -146,7 +148,63 @@ pub async fn apply_retention(db: &SqlitePool) -> Result<u64> {
         sqlx::query("SELECT retention_days FROM server_info WHERE id = 1").fetch_one(db).await?.get("retention_days");
     let Some(days) = days else { return Ok(0) };
     let cutoff = now_ms() - days * 24 * 3_600_000;
-    Ok(sqlx::query("DELETE FROM messages WHERE created_at < ?").bind(cutoff).execute(db).await?.rows_affected())
+    let n = sqlx::query("DELETE FROM messages WHERE created_at < ?").bind(cutoff).execute(db).await?.rows_affected();
+    if n > 0 {
+        delete_orphan_images(db).await?;
+    }
+    Ok(n)
+}
+
+// ---------- Imagens do chat ----------
+
+/// Espaço máximo das imagens do chat. Passou disso, as mais antigas são apagadas.
+pub const MAX_IMAGE_STORE: i64 = 300 * 1024 * 1024;
+
+pub async fn store_image(db: &SqlitePool, id: &[u8; 8], jpeg: &[u8]) -> Result<()> {
+    sqlx::query("INSERT OR IGNORE INTO images (id, data, created_at) VALUES (?, ?, ?)")
+        .bind(id.as_slice())
+        .bind(jpeg)
+        .bind(now_ms())
+        .execute(db)
+        .await?;
+    prune_images(db, MAX_IMAGE_STORE).await
+}
+
+pub async fn image(db: &SqlitePool, id: &[u8; 8]) -> Result<Option<Vec<u8>>> {
+    let row: Option<(Vec<u8>,)> =
+        sqlx::query_as("SELECT data FROM images WHERE id = ?").bind(id.as_slice()).fetch_optional(db).await?;
+    Ok(row.map(|r| r.0))
+}
+
+/// Mantém as imagens dentro de `max` bytes, apagando as mais antigas.
+pub async fn prune_images(db: &SqlitePool, max: i64) -> Result<()> {
+    let total: i64 =
+        sqlx::query("SELECT COALESCE(SUM(length(data)), 0) AS t FROM images").fetch_one(db).await?.get("t");
+    if total <= max {
+        return Ok(());
+    }
+    let rows: Vec<(Vec<u8>, i64)> =
+        sqlx::query_as("SELECT id, length(data) FROM images ORDER BY created_at, id").fetch_all(db).await?;
+    let mut over = total - max;
+    for (id, len) in rows {
+        if over <= 0 {
+            break;
+        }
+        sqlx::query("DELETE FROM images WHERE id = ?").bind(&id).execute(db).await?;
+        over -= len;
+    }
+    Ok(())
+}
+
+/// Apaga as imagens que nenhuma mensagem (não apagada) usa mais.
+pub async fn delete_orphan_images(db: &SqlitePool) -> Result<()> {
+    sqlx::query(
+        "DELETE FROM images WHERE id NOT IN
+         (SELECT image_id FROM messages WHERE image_id IS NOT NULL AND deleted_at IS NULL)",
+    )
+    .execute(db)
+    .await?;
+    Ok(())
 }
 
 // ---------- Cargos ----------
@@ -225,6 +283,8 @@ pub struct UserRow {
     /// Ainda é membro (não saiu nem foi expulso).
     pub member: bool,
     pub muted_until: Option<i64>,
+    /// Foto de perfil (identificador). `None` = sem foto.
+    pub avatar_id: Option<[u8; 8]>,
 }
 
 impl UserRow {
@@ -242,29 +302,52 @@ fn user_from_row(r: &SqliteRow) -> Result<UserRow> {
         display_name: r.get("display_name"),
         member: left.is_none(),
         muted_until: r.get("muted_until"),
+        avatar_id: r.get::<Option<Vec<u8>>, _>("avatar_id").and_then(|v| v.try_into().ok()),
     })
 }
 
-pub async fn user_by_id(db: &SqlitePool, id: i64) -> Result<Option<UserRow>> {
-    let row = sqlx::query("SELECT id, public_key, display_name, left_at, muted_until FROM users WHERE id = ?")
+/// Troca (ou tira, com `None`) a foto de perfil.
+pub async fn set_avatar(db: &SqlitePool, id: i64, png: Option<&[u8]>) -> Result<()> {
+    let avatar_id = png.map(|p| npc_common::protocol::avatar_id(p).to_vec());
+    sqlx::query("UPDATE users SET avatar = ?, avatar_id = ? WHERE id = ?")
+        .bind(png)
+        .bind(avatar_id)
         .bind(id)
-        .fetch_optional(db)
+        .execute(db)
         .await?;
+    Ok(())
+}
+
+/// A foto de perfil de alguém (PNG).
+pub async fn avatar(db: &SqlitePool, id: i64) -> Result<Option<Vec<u8>>> {
+    let row: Option<(Option<Vec<u8>>,)> =
+        sqlx::query_as("SELECT avatar FROM users WHERE id = ?").bind(id).fetch_optional(db).await?;
+    Ok(row.and_then(|r| r.0))
+}
+
+pub async fn user_by_id(db: &SqlitePool, id: i64) -> Result<Option<UserRow>> {
+    let row =
+        sqlx::query("SELECT id, public_key, display_name, left_at, muted_until, avatar_id FROM users WHERE id = ?")
+            .bind(id)
+            .fetch_optional(db)
+            .await?;
     row.as_ref().map(user_from_row).transpose()
 }
 
 pub async fn user_by_key(db: &SqlitePool, pk: &PublicKey) -> Result<Option<UserRow>> {
-    let row = sqlx::query("SELECT id, public_key, display_name, left_at, muted_until FROM users WHERE public_key = ?")
-        .bind(pk.0.as_slice())
-        .fetch_optional(db)
-        .await?;
+    let row = sqlx::query(
+        "SELECT id, public_key, display_name, left_at, muted_until, avatar_id FROM users WHERE public_key = ?",
+    )
+    .bind(pk.0.as_slice())
+    .fetch_optional(db)
+    .await?;
     row.as_ref().map(user_from_row).transpose()
 }
 
 /// Só quem ainda é membro.
 pub async fn members(db: &SqlitePool) -> Result<Vec<UserRow>> {
     let rows = sqlx::query(
-        "SELECT id, public_key, display_name, left_at, muted_until FROM users WHERE left_at IS NULL ORDER BY id",
+        "SELECT id, public_key, display_name, left_at, muted_until, avatar_id FROM users WHERE left_at IS NULL ORDER BY id",
     )
     .fetch_all(db)
     .await?;
@@ -528,7 +611,7 @@ pub async fn channel_kind(db: &SqlitePool, id: i64) -> Result<Option<ChannelKind
 
 // ---------- Mensagens ----------
 
-const MSG_COLS: &str = "id, channel_id, author_id, content, created_at, edited_at, hidden";
+const MSG_COLS: &str = "id, channel_id, author_id, content, created_at, edited_at, hidden, image_id, image_w, image_h";
 
 fn msg_from_row(r: &SqliteRow) -> Message {
     Message {
@@ -539,6 +622,15 @@ fn msg_from_row(r: &SqliteRow) -> Message {
         created_at: r.get("created_at"),
         edited_at: r.get("edited_at"),
         hidden: r.get::<i64, _>("hidden") != 0,
+        // Mensagem apagada não leva a imagem
+        image: match (r.get::<Option<String>, _>("content"), r.get::<Option<Vec<u8>>, _>("image_id")) {
+            (Some(_), Some(id)) => id.try_into().ok().map(|id| ImageRef {
+                id,
+                width: r.get::<Option<i64>, _>("image_w").unwrap_or(0).clamp(0, MAX_IMAGE_SIDE as i64) as u16,
+                height: r.get::<Option<i64>, _>("image_h").unwrap_or(0).clamp(0, MAX_IMAGE_SIDE as i64) as u16,
+            }),
+            _ => None,
+        },
     }
 }
 
@@ -548,18 +640,24 @@ pub async fn insert_message(
     author_id: i64,
     content: &str,
     hidden: bool,
+    image: Option<ImageRef>,
 ) -> Result<Message> {
     let now = now_ms();
-    let id =
-        sqlx::query("INSERT INTO messages (channel_id, author_id, content, created_at, hidden) VALUES (?, ?, ?, ?, ?)")
-            .bind(channel_id)
-            .bind(author_id)
-            .bind(content)
-            .bind(now)
-            .bind(hidden)
-            .execute(db)
-            .await?
-            .last_insert_rowid();
+    let id = sqlx::query(
+        "INSERT INTO messages (channel_id, author_id, content, created_at, hidden, image_id, image_w, image_h)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+    )
+    .bind(channel_id)
+    .bind(author_id)
+    .bind(content)
+    .bind(now)
+    .bind(hidden)
+    .bind(image.map(|i| i.id.to_vec()))
+    .bind(image.map(|i| i.width as i64))
+    .bind(image.map(|i| i.height as i64))
+    .execute(db)
+    .await?
+    .last_insert_rowid();
     Ok(Message {
         id,
         channel_id,
@@ -568,6 +666,7 @@ pub async fn insert_message(
         created_at: now,
         edited_at: None,
         hidden,
+        image,
     })
 }
 
@@ -592,11 +691,16 @@ pub async fn edit_message(db: &SqlitePool, id: i64, content: &str, hide: bool) -
 
 /// Apaga o texto de verdade; a linha fica para os clientes limparem o cache.
 pub async fn delete_message(db: &SqlitePool, id: i64) -> Result<()> {
+    let had_image = message(db, id).await?.is_some_and(|m| m.image.is_some());
     sqlx::query("UPDATE messages SET content = NULL, deleted_at = ? WHERE id = ? AND deleted_at IS NULL")
         .bind(now_ms())
         .bind(id)
         .execute(db)
         .await?;
+    // A imagem some junto (se nenhuma outra mensagem usa a mesma)
+    if had_image {
+        delete_orphan_images(db).await?;
+    }
     Ok(())
 }
 

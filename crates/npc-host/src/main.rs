@@ -89,7 +89,7 @@ async fn main() -> Result<()> {
                         id.public_key()
                     }
                     None => anyhow::bail!(
-                        "nenhuma conta neste computador. Abra o NPC e entre com usuário e senha primeiro \
+                        "nenhuma conta neste computador. Abra o NPC e crie uma conta (ou abra o seu perfil) primeiro \
                          (ou passe --owner-key <chave pública em hex>)."
                     ),
                 },

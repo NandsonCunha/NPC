@@ -21,6 +21,7 @@ fn user(id: i64, name: &str, online: bool, owner: bool) -> User {
         muted_until: None,
         // Lucas é moderador nos exemplos
         roles: if name == "Lucas" { vec![1] } else { vec![] },
+        avatar: None,
     }
 }
 
@@ -42,6 +43,7 @@ fn msgs(channel: i64, list: &[(i64, &str, i64)], first_id: i64) -> Vec<Message> 
             created_at: base + minute * 60_000,
             edited_at: None,
             hidden: false,
+            image: None,
         })
         .collect()
 }
@@ -152,6 +154,7 @@ pub fn build(my_name: &str) -> AppData {
                         (1, "pode ser o de sempre, abro o servidor às 21h", 7),
                         (1, "testando o NPC, inclusive 👀", 7),
                         (4, "ficou leve demais, nem parece que tá aberto", 10),
+                        (3, "<@1> você vem hoje né? chama o <@2> também", 12),
                     ],
                     1,
                 ),

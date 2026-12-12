@@ -1,20 +1,12 @@
 import { Theme } from "theme.slint";
 import { AppState } from "state.slint";
-import { Avatar, Button, Field, Icon, SectionTitle } from "components.slint";
+import { Button, Field, Icon, SectionTitle, Segmented } from "components.slint";
 
-// Tela de entrada: usuário + senha. Não existe cadastro: o mesmo par sempre gera a mesma conta.
+// Tela de entrada: criar uma conta neste PC ou abrir o arquivo de perfil que veio de outro PC.
 export component LoginPage inherits Rectangle {
     background: Theme.sidebar;
 
-    property <string> problems: AppState.login-problems(user.text, pass.text);
-    property <bool> mismatch: confirm.text != "" && confirm.text != pass.text;
-    property <bool> can-submit: !AppState.login-busy && user.text != "" && problems == "" && confirm.text == pass.text;
-
-    function submit() {
-        if can-submit {
-            AppState.login(user.text, pass.text, confirm.text);
-        }
-    }
+    property <int> tab: 0;   // 0 = criar conta, 1 = abrir perfil
 
     TouchArea { }
 
@@ -50,79 +42,120 @@ export component LoginPage inherits Rectangle {
                         font-weight: 700;
                         color: Theme.text;
                     }
-                    Text {
-                        text: "Não existe cadastro: escolha um usuário e uma senha. Com eles você entra na mesma conta em qualquer computador.";
-                        horizontal-alignment: center;
-                        wrap: word-wrap;
-                        color: Theme.text-muted;
-                        font-size: 13px;
+                    Segmented {
+                        options: ["Criar conta", "Abrir perfil"];
+                        current: tab;
+                        changed(i) => { tab = i; AppState.login-error = ""; }
                     }
                     Rectangle { height: 4px; }
 
-                    SectionTitle { text: "USUÁRIO"; }
-                    user := Field {
-                        placeholder: "ex.: marina";
-                        accepted => { pass.focus-input(); }
-                    }
-
-                    SectionTitle { text: "SENHA"; }
-                    pass := Field {
-                        placeholder: "mínimo 10 caracteres, com letra, número e símbolo";
-                        password: true;
-                        accepted => { confirm.focus-input(); }
-                    }
-                    if pass.text != "" && problems != "": Text {
-                        text: "Falta: " + problems;
-                        color: Theme.warning;
-                        font-size: Theme.font-small;
-                        wrap: word-wrap;
-                    }
-                    if pass.text != "" && problems == "": Text {
-                        text: "✓ Senha forte";
-                        color: Theme.success;
-                        font-size: Theme.font-small;
-                    }
-
-                    SectionTitle { text: "CONFIRME A SENHA"; }
-                    confirm := Field {
-                        placeholder: "digite a senha de novo";
-                        password: true;
-                        accepted => { submit(); }
-                    }
-                    if mismatch: Text {
-                        text: "As senhas não conferem";
-                        color: Theme.danger;
-                        font-size: Theme.font-small;
-                    }
-
-                    Rectangle {
-                        border-radius: Theme.radius;
-                        background: Theme.warning.with-alpha(0.12);
-                        HorizontalLayout {
-                            padding: 10px;
-                            spacing: 8px;
-                            Icon { source: @image-url("icons/key.svg"); width: 16px; height: 16px; tint: Theme.warning; }
-                            Text {
-                                text: "Não dá para recuperar a senha. Se esquecer ou digitar outra, vira uma conta nova.";
-                                color: Theme.warning;
-                                font-size: Theme.font-small;
-                                wrap: word-wrap;
-                                horizontal-stretch: 1;
-                            }
+                    if tab == 0: VerticalLayout {
+                        property <string> user-problem: AppState.username-problem(user.text);
+                        property <string> pass-problems: AppState.password-problems(user.text, pass.text);
+                        property <bool> can-create: !AppState.login-busy && user.text != "" && user-problem == ""
+                            && pass.text != "" && pass-problems == "" && confirm.text == pass.text;
+                        spacing: 10px;
+                        Text {
+                            text: "Sua conta fica guardada num arquivo de perfil trancado com esta senha. Para usar em outro computador, exporte o arquivo (Perfil → Conta) e abra-o lá.";
+                            wrap: word-wrap;
+                            color: Theme.text-muted;
+                            font-size: 13px;
+                        }
+                        SectionTitle { text: "USUÁRIO"; }
+                        user := Field {
+                            placeholder: "ex.: marina";
+                            accepted => { pass.focus-input(); }
+                        }
+                        if user.text != "" && user-problem != "": Text {
+                            text: user-problem;
+                            color: Theme.warning;
+                            font-size: Theme.font-small;
+                            wrap: word-wrap;
+                        }
+                        SectionTitle { text: "SENHA"; }
+                        pass := Field {
+                            placeholder: "mínimo 10 caracteres, com letra, número e símbolo";
+                            password: true;
+                            accepted => { confirm.focus-input(); }
+                        }
+                        if pass.text != "" && pass-problems != "": Text {
+                            text: "Falta: " + pass-problems;
+                            color: Theme.warning;
+                            font-size: Theme.font-small;
+                            wrap: word-wrap;
+                        }
+                        if pass.text != "" && pass-problems == "": Text {
+                            text: "✓ Senha forte";
+                            color: Theme.success;
+                            font-size: Theme.font-small;
+                        }
+                        SectionTitle { text: "CONFIRME A SENHA"; }
+                        confirm := Field {
+                            placeholder: "digite a senha de novo";
+                            password: true;
+                            accepted => { if can-create { AppState.create-account(user.text, pass.text, confirm.text); } }
+                        }
+                        if confirm.text != "" && confirm.text != pass.text: Text {
+                            text: "As senhas não conferem";
+                            color: Theme.danger;
+                            font-size: Theme.font-small;
+                        }
+                        if AppState.login-error != "": Text {
+                            text: AppState.login-error;
+                            color: Theme.danger;
+                            wrap: word-wrap;
+                        }
+                        Button {
+                            text: AppState.login-busy ? "Criando a sua conta..." : "Criar conta";
+                            primary: true;
+                            enabled: can-create;
+                            clicked => { if can-create { AppState.create-account(user.text, pass.text, confirm.text); } }
                         }
                     }
 
-                    if AppState.login-error != "": Text {
-                        text: AppState.login-error;
-                        color: Theme.danger;
-                        wrap: word-wrap;
-                    }
-
-                    Button {
-                        text: AppState.login-busy ? "Calculando a sua chave..." : "Entrar";
-                        primary: true;
-                        enabled: can-submit;
-                        clicked => { submit(); }
+                    if tab == 1: VerticalLayout {
+                        property <bool> can-open: !AppState.login-busy && AppState.login-file != "" && file-pass.text != "";
+                        spacing: 12px;
+                        Text {
+                            text: "Abra o arquivo .npc que você salvou no outro computador.";
+                            wrap: word-wrap;
+                            color: Theme.text-muted;
+                            font-size: 13px;
+                        }
+                        SectionTitle { text: "ARQUIVO DO PERFIL"; }
+                        HorizontalLayout {
+                            spacing: 10px;
+                            Text {
+                                text: AppState.login-file-name != "" ? AppState.login-file-name : "nenhum arquivo escolhido";
+                                color: AppState.login-file-name != "" ? Theme.text : Theme.text-faint;
+                                vertical-alignment: center;
+                                overflow: elide;
+                                horizontal-stretch: 1;
+                            }
+                            Button {
+                                text: "Escolher...";
+                                icon: @image-url("icons/key.svg");
+                                has-icon: true;
+                                clicked => { AppState.pick-profile-file(); }
+                            }
+                        }
+                        SectionTitle { text: "SENHA DO ARQUIVO"; }
+                        file-pass := Field {
+                            placeholder: "a senha que você escolheu ao salvar o perfil";
+                            password: true;
+                            accepted => { if can-open { AppState.open-profile-file(file-pass.text); } }
+                        }
+                        if AppState.login-error != "": Text {
+                            text: AppState.login-error;
+                            color: Theme.danger;
+                            wrap: word-wrap;
+                        }
+                        Button {
+                            text: AppState.login-busy ? "Abrindo..." : "Abrir perfil";
+                            primary: true;
+                            enabled: can-open;
+                            clicked => { if can-open { AppState.open-profile-file(file-pass.text); } }
+                        }
                     }
                 }
             }

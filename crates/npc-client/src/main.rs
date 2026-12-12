@@ -21,6 +21,7 @@ use npc_client::data::{
     AppData, ConnStatus, ServerConn, VoicePrefs, delete_cache, delete_host_dir, load_servers, new_host_dir,
     save_servers,
 };
+use npc_client::hotkey;
 use npc_client::net::{Emit, Net, NetEvent};
 use npc_client::voice::VoiceEngine;
 use npc_common::identity::{check_username, password_problems};
@@ -53,6 +54,8 @@ struct Ctx {
     emit: Option<Emit>,
     my_name: String,
     my_color: Color,
+    /// Minha foto de perfil (identificador), deste PC.
+    my_avatar: Option<[u8; 8]>,
     my_status: String,
     rng: u32,
     /// Hosts rodando dentro deste app, por id local do servidor.
@@ -71,11 +74,15 @@ struct Ctx {
     sharer: Option<npc_client::screen::Sharer>,
     share_announced: bool,
     viewer: Option<npc_client::screen::Viewer>,
+    /// Imagem escolhida para a próxima mensagem (já comprimida).
+    attachment: Option<npc_client::images::Prepared>,
+    /// Imagem aberta grande (identificador).
+    viewing_image: Option<[u8; 8]>,
 }
 
 impl Ctx {
     fn me(&self) -> Me<'_> {
-        Me { name: &self.my_name, color: self.my_color, status: &self.my_status }
+        Me { name: &self.my_name, color: self.my_color, status: &self.my_status, avatar: self.my_avatar }
     }
 
     fn username(&self) -> Option<String> {
@@ -336,6 +343,106 @@ fn apply_my_voice(app: &AppState, prefs: &VoicePrefs) {
     app.set_muted(prefs.self_muted || prefs.self_deafened);
     app.set_deafened(prefs.self_deafened);
     app.set_noise_suppression(!prefs.noise_filter_off);
+    // Aperte para falar (só onde dá para ler o teclado com o jogo na frente)
+    let ptt = prefs.push_to_talk && hotkey::SUPPORTED;
+    app.set_push_to_talk(ptt);
+    app.set_ptt_key(prefs.ptt_hotkey().to_string().into());
+    hotkey::set(ptt.then(|| prefs.ptt_hotkey()));
+}
+
+/// Alguém me mencionou. Com o app em outra janela: notificação do sistema. Com o app na frente,
+/// mas em outro canal: aviso dentro do app. No canal aberto: nada (já estou vendo).
+/// "Não perturbe" não avisa.
+fn notify_mention(app: &AppState, c: &Ctx, idx: usize, m: &Message) {
+    if c.demo || c.my_status == "dnd" {
+        return;
+    }
+    let s = &c.data.servers[idx];
+    let viewing =
+        app.get_page() == "server" && app.get_current_server() == idx as i32 && s.current_channel == Some(m.channel_id);
+    let focused = npc_client::notify::app_focused();
+    if focused && viewing {
+        return;
+    }
+    let me = c.me();
+    let who = ui_models::display_name(s, m.author_id, &me).unwrap_or_else(|| "Alguém".into());
+    let ch = s.channels.iter().find(|x| x.id == m.channel_id).map(|x| x.name.as_str()).unwrap_or("");
+    if focused {
+        app.set_toast(format!("{who} mencionou você em #{ch} ({})", s.name).into());
+        return;
+    }
+    let text = m
+        .content
+        .as_deref()
+        .map(|t| npc_client::mentions::decode(t, |id| ui_models::display_name(s, id, &me)))
+        .unwrap_or_default();
+    let body = if text.is_empty() { "mandou uma imagem".to_string() } else { npc_client::notify::short(&text, 140) };
+    npc_client::notify::show(&format!("{who} em #{ch} · {}", s.name), &body);
+}
+
+/// Texto digitado → texto para o host (`@Nome` vira `<@id>`).
+fn mention_text(s: &ServerConn, my_name: &str, text: &str) -> String {
+    let my_id = s.me.as_ref().map(|u| u.id);
+    let names: Vec<(i64, &str)> =
+        s.members.iter().map(|m| (m.id, if Some(m.id) == my_id { my_name } else { m.display_name.as_str() })).collect();
+    npc_client::mentions::encode(text, &names)
+}
+
+/// Mostra (ou tira) a imagem escolhida para enviar.
+fn set_attachment(app: &AppState, img: Option<&npc_client::images::Prepared>) {
+    app.set_attachment_busy(false);
+    match img.and_then(|i| ui_models::preview_image(&i.jpeg).map(|p| (i, p))) {
+        Some((i, preview)) => {
+            app.set_attachment(preview);
+            app.set_attachment_info(format!("{}×{} · {} KB", i.width, i.height, i.jpeg.len().div_ceil(1024)).into());
+            app.set_has_attachment(true);
+        }
+        None => {
+            app.set_has_attachment(false);
+            app.set_attachment(Default::default());
+            app.set_attachment_info(SharedString::new());
+        }
+    }
+}
+
+/// Mostra a minha foto de perfil na interface.
+fn apply_my_avatar(app: &AppState, c: &Ctx) {
+    let pic = ui_models::avatar_image(c.my_avatar);
+    app.set_my_has_picture(pic.is_some());
+    app.set_my_picture(pic.unwrap_or_default());
+}
+
+/// Foto escolhida → PNG quadrado pequeno (recorta o centro). Diminui até caber no limite.
+fn avatar_png(bytes: &[u8]) -> anyhow::Result<Vec<u8>> {
+    let img = image::load_from_memory(bytes).map_err(|_| anyhow::anyhow!("não consegui abrir essa imagem"))?;
+    for size in [96u32, 72, 56] {
+        let small = img.resize_to_fill(size, size, image::imageops::FilterType::Lanczos3);
+        let mut out = std::io::Cursor::new(Vec::new());
+        small.write_to(&mut out, image::ImageFormat::Png)?;
+        let out = out.into_inner();
+        if out.len() <= npc_common::protocol::MAX_AVATAR_BYTES {
+            return Ok(out);
+        }
+    }
+    anyhow::bail!("imagem complexa demais para virar foto de perfil")
+}
+
+/// Troca (ou tira, com `None`) a minha foto: salva, avisa todos os servidores e redesenha.
+fn set_my_avatar(ui: &AppWindow, c: &mut Ctx, png: Option<Vec<u8>>) -> anyhow::Result<()> {
+    npc_client::avatars::set_mine(png.as_deref())?;
+    c.my_avatar = png.as_deref().map(npc_common::protocol::avatar_id);
+    for s in &c.data.servers {
+        s.send(ClientMsg::SetAvatar { png: png.clone() });
+    }
+    apply_my_avatar(&ui.global::<AppState>(), c);
+    // O arquivo do perfil leva a foto junto
+    if let Some(id) = c.identity.lock().unwrap().as_ref().filter(|i| i.can_export())
+        && let Err(e) = profile::profile_file_bytes(id)
+    {
+        npc_client::errlog::note(format!("Não consegui atualizar o arquivo do perfil: {e:#}"));
+    }
+    redraw(ui, c);
+    Ok(())
 }
 
 fn redraw(ui: &AppWindow, ctx: &Ctx) {
@@ -410,7 +517,7 @@ fn main() -> Result<(), slint::PlatformError> {
         Some(Identity::generate())
     } else {
         Identity::load(&Identity::default_path()).unwrap_or_else(|e| {
-            eprintln!("Aviso: {e:#}. Faça login de novo.");
+            eprintln!("Aviso: {e:#}. Crie uma conta ou abra o arquivo do seu perfil.");
             None
         })
     };
@@ -425,6 +532,11 @@ fn main() -> Result<(), slint::PlatformError> {
         load_profile()
     };
 
+    if !demo {
+        hotkey::start_watcher();
+        // Cache de imagens do chat dentro do limite (em segundo plano)
+        std::thread::spawn(|| npc_client::images::prune(npc_client::images::MAX_CACHE_BYTES));
+    }
     let net = if demo {
         None
     } else {
@@ -446,6 +558,7 @@ fn main() -> Result<(), slint::PlatformError> {
         emit: None,
         my_name: profile.name.clone(),
         my_color: rgb(profile.color),
+        my_avatar: if demo { None } else { npc_client::avatars::my_id() },
         my_status: profile.status.clone(),
         rng: 0x1234_5678,
         hosts: HashMap::new(),
@@ -457,6 +570,8 @@ fn main() -> Result<(), slint::PlatformError> {
         sharer: None,
         share_announced: false,
         viewer: None,
+        attachment: None,
+        viewing_image: None,
     }));
 
     // A rede chama `emit` (de outra thread): guarda o evento e acorda a interface.
@@ -482,10 +597,16 @@ fn main() -> Result<(), slint::PlatformError> {
         app.set_my_color(c.my_color);
         app.set_my_bio(profile.bio.as_str().into());
         app.set_my_status(profile.status.as_str().into());
-        let id_info = c.identity.lock().unwrap().as_ref().map(|i| (i.username().to_string(), i.public_key()));
-        if let Some((user, pk)) = id_info {
+        apply_my_avatar(&app, &c);
+        let id_info =
+            c.identity.lock().unwrap().as_ref().map(|i| (i.username().to_string(), i.public_key(), i.backed_up()));
+        if let Some((user, pk, backed_up)) = id_info {
             app.set_my_username(user.into());
             app.set_my_fingerprint(pk.fingerprint().into());
+            app.set_my_backed_up(backed_up || demo);
+            if !backed_up && !demo {
+                app.set_dialog("backup-reminder".into());
+            }
             app.set_logged_in(true);
             let warning = c.connect_saved().into_iter().next();
             apply_my_voice(&app, &c.voice_prefs);
@@ -582,6 +703,11 @@ fn main() -> Result<(), slint::PlatformError> {
                     .then(|| my_voice(&c.data.servers[idx]))
                     .flatten();
                 let voice_changed = matches!(ev, NetEvent::Msg(ServerMsg::VoiceStates(_)));
+                if let NetEvent::Msg(ServerMsg::MessageCreated(m)) = &ev
+                    && c.data.servers[idx].mentions_me(m)
+                {
+                    notify_mention(&app, &c, idx, m);
+                }
                 let changed = c.data.servers[idx].apply(ev);
                 if voice_changed && app.get_voice_server() == idx as i32 {
                     share::check_watching(&mut c, &app);
@@ -724,17 +850,45 @@ fn main() -> Result<(), slint::PlatformError> {
     app.on_send_message({
         let (ui, ctx) = (ui.as_weak(), ctx.clone());
         move |text| {
-            let text = text.trim().to_string();
-            if text.is_empty() {
-                return;
-            }
             let ui = ui.unwrap();
             let app = ui.global::<AppState>();
             let mut c = ctx.borrow_mut();
             let demo = c.demo;
             let Some(idx) = current(&ui, &mut c) else { return };
+            let text = mention_text(&c.data.servers[idx], &c.my_name, text.trim());
+            let attachment = c.attachment.take();
+            set_attachment(&app, None);
             let s = &mut c.data.servers[idx];
             let Some(ch) = s.current_channel else { return };
+            if let Some(img) = attachment {
+                // Guarda já a minha imagem: aparece assim que o host confirmar, sem baixar de volta
+                let id = match npc_client::images::store(&img.jpeg) {
+                    Ok(id) => id,
+                    Err(e) => return show_error(&app, format!("Não consegui usar essa imagem: {e:#}")),
+                };
+                let (width, height) = (img.width, img.height);
+                if demo {
+                    let m = Message {
+                        id: s.messages.get(&ch).and_then(|v| v.last()).map(|m| m.id + 1).unwrap_or(1),
+                        channel_id: ch,
+                        author_id: s.me.as_ref().map(|u| u.id).unwrap_or(0),
+                        content: Some(text),
+                        created_at: chrono::Local::now().timestamp_millis(),
+                        edited_at: None,
+                        hidden: false,
+                        image: Some(npc_common::protocol::ImageRef { id, width, height }),
+                    };
+                    s.apply(NetEvent::Msg(ServerMsg::MessageCreated(m)));
+                } else if !s.send(ClientMsg::SendImage { channel_id: ch, content: text, jpeg: img.jpeg, width, height })
+                {
+                    app.set_toast("Sem conexão com o host. A imagem não foi enviada.".into());
+                }
+                redraw(&ui, &c);
+                return;
+            }
+            if text.is_empty() {
+                return;
+            }
             if demo {
                 // Sem rede: a mensagem entra direto, como se o host tivesse respondido
                 let id = s.messages.get(&ch).and_then(|v| v.last()).map(|m| m.id + 1).unwrap_or(1);
@@ -748,6 +902,7 @@ fn main() -> Result<(), slint::PlatformError> {
                     created_at,
                     edited_at: None,
                     hidden: false,
+                    image: None,
                 };
                 s.apply(NetEvent::Msg(ServerMsg::MessageCreated(m)));
             } else if !s.send(ClientMsg::SendMessage { channel_id: ch, content: text }) {
@@ -755,6 +910,144 @@ fn main() -> Result<(), slint::PlatformError> {
             }
             // No modo real, a mensagem aparece quando o host confirmar (MessageCreated)
             redraw(&ui, &c);
+        }
+    });
+
+    // Sugestões ao digitar @ (membros do servidor aberto, menos eu)
+    app.on_composer_edited({
+        let (ui, ctx) = (ui.as_weak(), ctx.clone());
+        move |text| {
+            let ui = ui.unwrap();
+            let app = ui.global::<AppState>();
+            let mut c = ctx.borrow_mut();
+            let options = match (npc_client::mentions::typing(&text), current(&ui, &mut c)) {
+                (Some(q), Some(idx)) => {
+                    let s = &c.data.servers[idx];
+                    let my_id = s.me.as_ref().map(|u| u.id);
+                    let q = q.to_lowercase();
+                    let mut found: Vec<_> = s
+                        .members
+                        .iter()
+                        .filter(|m| Some(m.id) != my_id)
+                        .filter_map(|m| {
+                            let n = m.display_name.to_lowercase();
+                            // Começa com o que foi digitado vem antes de só conter
+                            if n.starts_with(&q) {
+                                Some((0, !m.online, n, m))
+                            } else if n.contains(&q) {
+                                Some((1, !m.online, n, m))
+                            } else {
+                                None
+                            }
+                        })
+                        .collect();
+                    found.sort_by(|a, b| (a.0, a.1, &a.2).cmp(&(b.0, b.1, &b.2)));
+                    found
+                        .into_iter()
+                        .take(6)
+                        .map(|(_, _, _, m)| {
+                            let pic = ui_models::avatar_image(m.avatar);
+                            MentionOption {
+                                name: m.display_name.as_str().into(),
+                                initials: initials(&m.display_name).into(),
+                                color: color_for(&m.public_key),
+                                has_picture: pic.is_some(),
+                                picture: pic.unwrap_or_default(),
+                            }
+                        })
+                        .collect()
+                }
+                _ => vec![],
+            };
+            app.set_mention_options(model(options));
+        }
+    });
+    app.on_pick_mention(|text, name| npc_client::mentions::complete(&text, &name).into());
+
+    // ---------- Imagens no chat ----------
+    app.on_pick_image({
+        let (ui, ctx) = (ui.as_weak(), ctx.clone());
+        move || {
+            let (ui, ctx) = (ui.clone(), ctx.clone());
+            let _ = slint::spawn_local(async move {
+                let Some(file) = rfd::AsyncFileDialog::new()
+                    .set_title("Enviar imagem")
+                    .add_filter("Imagens", &["png", "jpg", "jpeg", "webp", "gif", "bmp"])
+                    .pick_file()
+                    .await
+                else {
+                    return;
+                };
+                let bytes = file.read().await;
+                if let Some(ui) = ui.upgrade() {
+                    ui.global::<AppState>().set_attachment_busy(true);
+                }
+                // Reduzir e comprimir demora um pouco: fora da interface
+                let (tx, rx) = tokio::sync::oneshot::channel();
+                std::thread::spawn(move || {
+                    let _ = tx.send(npc_client::images::prepare(&bytes));
+                });
+                let result = rx.await.unwrap_or_else(|_| Err(anyhow::anyhow!("falhou ao preparar")));
+                let Some(ui) = ui.upgrade() else { return };
+                let app = ui.global::<AppState>();
+                match result {
+                    Ok(img) => {
+                        set_attachment(&app, Some(&img));
+                        ctx.borrow_mut().attachment = Some(img);
+                    }
+                    Err(e) => {
+                        set_attachment(&app, None);
+                        show_error(&app, format!("Não consegui usar essa imagem: {e:#}"));
+                    }
+                }
+            });
+        }
+    });
+    app.on_clear_attachment({
+        let (ui, ctx) = (ui.as_weak(), ctx.clone());
+        move || {
+            ctx.borrow_mut().attachment = None;
+            set_attachment(&ui.unwrap().global::<AppState>(), None);
+        }
+    });
+    app.on_open_image({
+        let (ui, ctx) = (ui.as_weak(), ctx.clone());
+        move |key| {
+            let ui = ui.unwrap();
+            let app = ui.global::<AppState>();
+            let Some(id) = hex::decode(key.as_str()).ok().and_then(|v| <[u8; 8]>::try_from(v).ok()) else { return };
+            let Some((img, w, h)) = ui_models::full_image(&id) else { return };
+            app.set_viewer_image(img);
+            app.set_viewer_w(w as i32);
+            app.set_viewer_h(h as i32);
+            app.set_viewer_open(true);
+            ctx.borrow_mut().viewing_image = Some(id);
+        }
+    });
+    app.on_save_image({
+        let (ui, ctx) = (ui.as_weak(), ctx.clone());
+        move || {
+            let Some(id) = ctx.borrow().viewing_image else { return };
+            let Some(bytes) = npc_client::images::load(&id) else { return };
+            let ui = ui.clone();
+            let _ = slint::spawn_local(async move {
+                let Some(file) = rfd::AsyncFileDialog::new()
+                    .set_title("Salvar imagem")
+                    .set_directory(dirs::download_dir().unwrap_or_default())
+                    .set_file_name(format!("imagem-{}.jpg", hex::encode(&id[..4])))
+                    .add_filter("JPEG", &["jpg"])
+                    .save_file()
+                    .await
+                else {
+                    return;
+                };
+                let Some(ui) = ui.upgrade() else { return };
+                let app = ui.global::<AppState>();
+                match std::fs::write(file.path(), &bytes) {
+                    Ok(()) => app.set_toast(format!("Imagem salva em {}", file.path().display()).into()),
+                    Err(e) => show_error(&app, format!("Não consegui salvar a imagem: {e}")),
+                }
+            });
         }
     });
 
@@ -774,14 +1067,20 @@ fn main() -> Result<(), slint::PlatformError> {
     app.on_edit_message({
         let (ui, ctx) = (ui.as_weak(), ctx.clone());
         move |id, text| {
-            let text = text.trim().to_string();
             let ui = ui.unwrap();
             let app = ui.global::<AppState>();
             let mut c = ctx.borrow_mut();
             let demo = c.demo;
             let Some(idx) = current(&ui, &mut c) else { return };
+            let text = mention_text(&c.data.servers[idx], &c.my_name, text.trim());
             let s = &mut c.data.servers[idx];
-            if text.is_empty() {
+            // Mensagem com imagem pode ficar só com a imagem
+            let has_image = s
+                .current_channel
+                .and_then(|ch| s.messages.get(&ch))
+                .and_then(|v| v.iter().find(|m| m.id == id as i64))
+                .is_some_and(|m| m.image.is_some());
+            if text.is_empty() && !has_image {
                 app.set_pending_delete(id);
                 app.set_dialog("delete-message".into());
                 return;
@@ -1095,6 +1394,7 @@ fn main() -> Result<(), slint::PlatformError> {
                     sharing: false,
                     viewers: SharedString::new(),
                     viewer_count: 0,
+                    ..Default::default()
                 }];
                 // Demonstração: todo mundo na call, com um exemplo de cada situação
                 for m in s.members.iter().filter(|m| Some(m.id) != my_id).take(8) {
@@ -1114,6 +1414,7 @@ fn main() -> Result<(), slint::PlatformError> {
                         sharing: n == "Lucas",
                         viewers: if n == "Lucas" { "Bia, Rafa".into() } else { SharedString::new() },
                         viewer_count: if n == "Lucas" { 2 } else { 0 },
+                        ..Default::default()
                     });
                 }
                 app.set_voice_channel_name(label.into());
@@ -1311,6 +1612,80 @@ fn main() -> Result<(), slint::PlatformError> {
         }
     });
 
+    // ---------- Foto de perfil ----------
+    app.on_pick_avatar({
+        let (ui, ctx) = (ui.as_weak(), ctx.clone());
+        move || {
+            if ctx.borrow().demo {
+                ui.unwrap().global::<AppState>().set_toast("No modo demonstração não dá para trocar a foto.".into());
+                return;
+            }
+            let (ui, ctx) = (ui.clone(), ctx.clone());
+            let _ = slint::spawn_local(async move {
+                let Some(file) = rfd::AsyncFileDialog::new()
+                    .set_title("Escolher foto de perfil")
+                    .add_filter("Imagens", &["png", "jpg", "jpeg", "webp", "gif"])
+                    .pick_file()
+                    .await
+                else {
+                    return;
+                };
+                let bytes = file.read().await;
+                let Some(ui) = ui.upgrade() else { return };
+                let app = ui.global::<AppState>();
+                let result = avatar_png(&bytes).and_then(|png| set_my_avatar(&ui, &mut ctx.borrow_mut(), Some(png)));
+                match result {
+                    Ok(()) => app.set_toast("Foto de perfil trocada".into()),
+                    Err(e) => show_error(&app, format!("Não consegui usar essa foto: {e:#}")),
+                }
+            });
+        }
+    });
+    app.on_remove_avatar({
+        let (ui, ctx) = (ui.as_weak(), ctx.clone());
+        move || {
+            let ui = ui.unwrap();
+            if let Err(e) = set_my_avatar(&ui, &mut ctx.borrow_mut(), None) {
+                show_error(&ui.global::<AppState>(), format!("Não consegui tirar a foto: {e:#}"));
+            }
+        }
+    });
+
+    // ---------- Aperte para falar ----------
+    app.set_ptt_supported(hotkey::SUPPORTED);
+    app.on_set_push_to_talk({
+        let (ui, ctx) = (ui.as_weak(), ctx.clone());
+        move |on| {
+            let ui = ui.unwrap();
+            let mut c = ctx.borrow_mut();
+            c.voice_prefs.push_to_talk = on && hotkey::SUPPORTED;
+            c.save_voice_prefs();
+            apply_my_voice(&ui.global::<AppState>(), &c.voice_prefs);
+        }
+    });
+    let set_ptt_key = {
+        let (ui, ctx) = (ui.as_weak(), ctx.clone());
+        move |key: Option<hotkey::Hotkey>| {
+            let ui = ui.unwrap();
+            let app = ui.global::<AppState>();
+            app.set_ptt_capturing(false);
+            let Some(key) = key else {
+                app.set_toast("Essa tecla não dá para usar. Tente uma letra, número, F1–F12, Espaço ou um botão lateral do mouse.".into());
+                return;
+            };
+            let mut c = ctx.borrow_mut();
+            c.voice_prefs.ptt_key = key.to_string();
+            c.save_voice_prefs();
+            apply_my_voice(&app, &c.voice_prefs);
+            app.set_toast(format!("Aperte para falar: {key}").into());
+        }
+    };
+    app.on_set_ptt_key({
+        let set_ptt_key = set_ptt_key.clone();
+        move |text, shift, ctrl, alt| set_ptt_key(hotkey::Hotkey::from_slint(&text, shift, ctrl, alt))
+    });
+    app.on_set_ptt_mouse(move |back| set_ptt_key(Some(hotkey::Hotkey::mouse(back))));
+
     // Teste de microfone: usa o motor da call se estiver numa; senão abre só para medir
     let mic_timer = Rc::new(Timer::default());
     app.on_open_mic_test({
@@ -1413,18 +1788,15 @@ fn main() -> Result<(), slint::PlatformError> {
         }
     });
 
-    // ---------- Login ----------
-    app.on_login_problems(|user, pass| {
-        if user.trim().is_empty() {
-            return SharedString::new();
-        }
-        if let Err(e) = check_username(&user) {
-            return e.into();
-        }
-        password_problems(&user, &pass).join(", ").into()
+    // ---------- Conta: criar, abrir perfil, exportar perfil ----------
+    app.on_username_problem(|user| match check_username(&user) {
+        _ if user.trim().is_empty() => SharedString::new(),
+        Ok(()) => SharedString::new(),
+        Err(e) => e.into(),
     });
+    app.on_password_problems(|user, pass| password_problems(&user, &pass).join(", ").into());
 
-    app.on_login({
+    app.on_create_account({
         let (ui, identity) = (ui.as_weak(), ctx.borrow().identity.clone());
         move |user, pass, confirm| {
             let ui_s = ui.unwrap();
@@ -1435,10 +1807,10 @@ fn main() -> Result<(), slint::PlatformError> {
             }
             app.set_login_busy(true);
             app.set_login_error(SharedString::new());
-            // O Argon2 leva ~0,3 s: roda fora da thread da interface para não travar a tela.
+            // O Argon2 leva ~0,5 s: roda fora da thread da interface para não travar a tela.
             let (ui, identity) = (ui.clone(), identity.clone());
             std::thread::spawn(move || {
-                let result = Identity::from_login(&user, &pass).and_then(|id| {
+                let result = Identity::create(&user, &pass).and_then(|id| {
                     id.save(&Identity::default_path())?;
                     Ok(id)
                 });
@@ -1450,9 +1822,122 @@ fn main() -> Result<(), slint::PlatformError> {
                             *identity.lock().unwrap() = Some(id);
                             app.invoke_logged_in_done();
                         }
-                        Err(e) => app.set_login_error(format!("{e}").into()),
+                        Err(e) => app.set_login_error(format!("{e:#}").into()),
                     }
                 });
+            });
+        }
+    });
+
+    app.on_pick_profile_file({
+        let ui = ui.as_weak();
+        move || {
+            let ui = ui.clone();
+            let _ = slint::spawn_local(async move {
+                let Some(file) = rfd::AsyncFileDialog::new()
+                    .set_title("Abrir arquivo de perfil")
+                    .add_filter("Perfil do NPC", &[npc_common::identity::PROFILE_EXT])
+                    .pick_file()
+                    .await
+                else {
+                    return;
+                };
+                let Some(ui) = ui.upgrade() else { return };
+                let app = ui.global::<AppState>();
+                app.set_login_file(file.path().to_string_lossy().to_string().into());
+                app.set_login_file_name(file.file_name().into());
+                app.set_login_error(SharedString::new());
+            });
+        }
+    });
+
+    app.on_open_profile_file({
+        let (ui, identity) = (ui.as_weak(), ctx.borrow().identity.clone());
+        move |pass| {
+            let ui_s = ui.unwrap();
+            let app = ui_s.global::<AppState>();
+            let path = std::path::PathBuf::from(app.get_login_file().as_str());
+            app.set_login_busy(true);
+            app.set_login_error(SharedString::new());
+            // O Argon2 leva ~0,5 s: roda fora da thread da interface para não travar a tela.
+            // Grava o perfil e a chave aqui; o `logged_in_done` relê o perfil do disco.
+            let (ui, identity) = (ui.clone(), identity.clone());
+            std::thread::spawn(move || {
+                let opened = std::fs::read(&path)
+                    .map_err(|e| anyhow::anyhow!("não consegui ler o arquivo: {e}"))
+                    .and_then(|bytes| Identity::import_profile(&bytes, &pass))
+                    .and_then(|(id, extra)| {
+                        let bundle: profile::ProfileBundle = serde_json::from_slice(&extra).unwrap_or_default();
+                        bundle.apply(id.username())?;
+                        id.save(&Identity::default_path())?;
+                        Ok(id)
+                    });
+                let _ = ui.upgrade_in_event_loop(move |ui| {
+                    let app = ui.global::<AppState>();
+                    app.set_login_busy(false);
+                    match opened {
+                        Ok(id) => {
+                            *identity.lock().unwrap() = Some(id);
+                            app.set_login_file(SharedString::new());
+                            app.set_login_file_name(SharedString::new());
+                            app.invoke_logged_in_done();
+                        }
+                        Err(e) => app.set_login_error(format!("{e:#}").into()),
+                    }
+                });
+            });
+        }
+    });
+
+    app.on_export_profile({
+        let (ui, ctx) = (ui.as_weak(), ctx.clone());
+        move || {
+            let ui_s = ui.unwrap();
+            let app = ui_s.global::<AppState>();
+            let identity = ctx.borrow().identity.clone();
+            let Some(id) = identity.lock().unwrap().clone() else { return };
+            // Gera o arquivo atualizado (rápido: a chave do arquivo já está calculada)
+            let bytes = match profile::profile_file_bytes(&id) {
+                Ok(b) => b,
+                Err(e) => {
+                    show_error(&app, format!("Não consegui gerar o arquivo do perfil: {e:#}"));
+                    return;
+                }
+            };
+            let file_name = format!("{}.{}", id.username(), npc_common::identity::PROFILE_EXT);
+            let ui = ui.clone();
+            let _ = slint::spawn_local(async move {
+                let mut dialog = rfd::AsyncFileDialog::new()
+                    .set_title("Exportar arquivo do perfil")
+                    .set_file_name(&file_name)
+                    .add_filter("Perfil do NPC", &[npc_common::identity::PROFILE_EXT]);
+                if let Some(dir) = dirs::download_dir() {
+                    dialog = dialog.set_directory(dir);
+                }
+                let Some(file) = dialog.save_file().await else { return };
+                let result = npc_common::identity::write_private(file.path(), &bytes);
+                let Some(ui) = ui.upgrade() else { return };
+                let app = ui.global::<AppState>();
+                match result {
+                    Ok(()) => {
+                        // Marca a conta como "com cópia" (some o aviso)
+                        if let Some(id) = identity.lock().unwrap().as_mut() {
+                            id.set_backed_up(true);
+                            if let Err(e) = id.save(&Identity::default_path()) {
+                                npc_client::errlog::note(format!("Não consegui salvar a identidade: {e:#}"));
+                            }
+                        }
+                        app.set_my_backed_up(true);
+                        app.set_toast(
+                            format!(
+                                "Perfil exportado em {}. Guarde uma cópia fora deste PC (pendrive, nuvem...).",
+                                file.path().display()
+                            )
+                            .into(),
+                        );
+                    }
+                    Err(e) => show_error(&app, format!("Não consegui salvar o arquivo do perfil: {e:#}")),
+                }
             });
         }
     });
@@ -1463,15 +1948,30 @@ fn main() -> Result<(), slint::PlatformError> {
             let ui = ui.unwrap();
             let app = ui.global::<AppState>();
             let mut c = ctx.borrow_mut();
-            let Some((user, pk)) =
-                c.identity.lock().unwrap().as_ref().map(|i| (i.username().to_string(), i.public_key()))
+            let Some((user, pk, backed_up)) =
+                c.identity.lock().unwrap().as_ref().map(|i| (i.username().to_string(), i.public_key(), i.backed_up()))
             else {
                 return;
             };
             app.set_my_username(user.as_str().into());
             app.set_my_fingerprint(pk.fingerprint().into());
-            // Primeira vez neste PC: o nome de exibição começa igual ao usuário.
-            if !profile::profile_path().exists() {
+            app.set_my_backed_up(backed_up);
+            if !backed_up {
+                app.set_dialog("backup-reminder".into());
+            }
+            // Perfil que veio do arquivo (ou que já estava neste PC): aplica nome, cor, bio...
+            if profile::profile_path().exists() {
+                let p = load_profile();
+                c.my_name = p.name.clone();
+                c.my_color = rgb(p.color);
+                c.my_status = p.status.clone();
+                app.set_my_name(p.name.as_str().into());
+                app.set_my_initials(initials(&p.name).into());
+                app.set_my_color(c.my_color);
+                app.set_my_bio(p.bio.as_str().into());
+                app.set_my_status(p.status.as_str().into());
+            } else {
+                // Primeira vez neste PC: o nome de exibição começa igual ao usuário.
                 let name = capitalize(&user);
                 c.my_name = name.clone();
                 let _ = save_profile(&Profile {
@@ -1482,6 +1982,14 @@ fn main() -> Result<(), slint::PlatformError> {
                 });
                 app.set_my_name(name.as_str().into());
                 app.set_my_initials(initials(&name).into());
+            }
+            c.my_avatar = npc_client::avatars::my_id();
+            apply_my_avatar(&app, &c);
+            // Cria (ou atualiza) o arquivo de perfil na pasta do app
+            if let Some(id) = c.identity.lock().unwrap().as_ref().filter(|i| i.can_export())
+                && let Err(e) = profile::profile_file_bytes(id)
+            {
+                npc_client::errlog::note(format!("Não consegui gravar o arquivo do perfil: {e:#}"));
             }
             let warnings = c.connect_saved();
             apply_my_voice(&app, &c.voice_prefs);
@@ -1597,11 +2105,36 @@ fn main() -> Result<(), slint::PlatformError> {
                     }
                 }
                 "profile" => app.invoke_open_profile(),
+                // Imagem de exemplo no chat (degradê gerado aqui, sem arquivo)
+                "image" => {
+                    let img = image::RgbImage::from_fn(960, 540, |x, y| {
+                        image::Rgb([(x * 255 / 960) as u8, (y * 255 / 540) as u8, 180])
+                    });
+                    let mut png = std::io::Cursor::new(Vec::new());
+                    let _ = image::DynamicImage::ImageRgb8(img).write_to(&mut png, image::ImageFormat::Png);
+                    if let Ok(p) = npc_client::images::prepare(png.get_ref()) {
+                        ctx.borrow_mut().attachment = Some(p);
+                        app.invoke_send_message("print da partida de ontem".into());
+                    }
+                }
+                "attach" => {
+                    let img = image::RgbImage::from_fn(400, 300, |x, _| image::Rgb([90, (x * 255 / 400) as u8, 200]));
+                    let mut png = std::io::Cursor::new(Vec::new());
+                    let _ = image::DynamicImage::ImageRgb8(img).write_to(&mut png, image::ImageFormat::Png);
+                    if let Ok(p) = npc_client::images::prepare(png.get_ref()) {
+                        set_attachment(&app, Some(&p));
+                        ctx.borrow_mut().attachment = Some(p);
+                    }
+                }
+                "mention" => app.invoke_composer_edited("chama o @".into()),
                 "minimize" => app.set_call_minimized(true),
                 "settings" => app.invoke_open_settings(),
                 t if t.starts_with("tab-") => app.set_settings_tab(t[4..].into()),
                 "home" => app.invoke_go_home(),
                 "login" => app.set_logged_in(false),
+                "no-backup" => app.set_my_backed_up(false),
+                "backup-reminder" => app.set_dialog("backup-reminder".into()),
+                "logout" => app.set_dialog("logout".into()),
                 "join" => app.set_dialog("join".into()),
                 "create" => app.set_dialog("create".into()),
                 "invite" => app.invoke_open_invite(),
