@@ -126,7 +126,7 @@ pub fn build(my_name: &str) -> AppData {
             me(true),
             user(2, "Lucas", true, false),
             user(3, "Bia", true, false),
-            // Rafa está silenciado: a última mensagem dele só o dono vê
+            // Rafa está silenciado: a última mensagem dele só os admins veem
             User {
                 muted_until: Some(chrono::Local::now().timestamp_millis() + 3_600_000),
                 ..user(4, "Rafa", true, false)

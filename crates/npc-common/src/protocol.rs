@@ -374,23 +374,23 @@ pub enum ClientMsg {
     },
     /// Sair do servidor (deixa de ser membro; para voltar, precisa de convite).
     Leave,
-    /// Só o dono: silencia por `minutes` (0 = tira o silêncio).
+    /// `perm::MUTE_MEMBERS`: silencia por `minutes` (0 = tira o silêncio).
     Mute {
         user_id: i64,
         minutes: u32,
     },
-    /// Só o dono: expulsa (pode voltar com convite novo).
+    /// `perm::KICK`: expulsa (pode voltar com convite novo).
     Kick {
         user_id: i64,
     },
-    /// Só o dono: expulsa e impede de voltar.
+    /// `perm::BAN`: expulsa e impede de voltar.
     Ban {
         user_id: i64,
         reason: Option<String>,
     },
-    /// Só o dono: lista os banidos (resposta: `Bans`).
+    /// `perm::BAN`: lista os banidos (resposta: `Bans`).
     ListBans,
-    /// Só o dono.
+    /// `perm::BAN`.
     Unban {
         public_key: PublicKey,
     },

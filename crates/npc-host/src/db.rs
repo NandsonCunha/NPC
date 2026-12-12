@@ -26,8 +26,42 @@ pub async fn open(path: &Path) -> Result<SqlitePool> {
         .connect_with(opts)
         .await
         .with_context(|| format!("não consegui abrir o banco {}", path.display()))?;
-    sqlx::migrate!("./migrations").run(&pool).await.context("falha ao atualizar o esquema do banco")?;
+    let migrator = sqlx::migrate!("./migrations");
+    fix_line_ending_checksums(&pool, &migrator).await?;
+    migrator.run(&pool).await.context("falha ao atualizar o esquema do banco")?;
     Ok(pool)
+}
+
+/// O sqlx confere o SHA-384 do texto de cada migração já aplicada. Se o `.sql` foi
+/// compilado com outra quebra de linha (CRLF no checkout do Windows, LF no Linux), o
+/// checksum muda e o banco não abre. Aqui, se o checksum salvo bate com a mesma migração
+/// em LF ou CRLF, ele é atualizado para o deste executável.
+async fn fix_line_ending_checksums(db: &SqlitePool, migrator: &sqlx::migrate::Migrator) -> Result<()> {
+    use sha2::{Digest, Sha384};
+    let has_table = sqlx::query("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = '_sqlx_migrations'")
+        .fetch_optional(db)
+        .await?
+        .is_some();
+    if !has_table {
+        return Ok(());
+    }
+    for m in migrator.iter() {
+        let lf = m.sql.replace("\r\n", "\n");
+        let crlf = lf.replace('\n', "\r\n");
+        for variant in [lf, crlf] {
+            let sum = Sha384::digest(variant.as_bytes()).to_vec();
+            if sum.as_slice() == &*m.checksum {
+                continue;
+            }
+            sqlx::query("UPDATE _sqlx_migrations SET checksum = ? WHERE version = ? AND checksum = ?")
+                .bind(&*m.checksum)
+                .bind(m.version)
+                .bind(sum)
+                .execute(db)
+                .await?;
+        }
+    }
+    Ok(())
 }
 
 // ---------- Servidor ----------
@@ -248,6 +282,8 @@ pub async fn remove_member(db: &SqlitePool, id: i64) -> Result<()> {
     let mut tx = db.begin().await?;
     sqlx::query("UPDATE users SET left_at = ? WHERE id = ?").bind(now_ms()).bind(id).execute(&mut *tx).await?;
     sqlx::query("DELETE FROM read_states WHERE user_id = ?").bind(id).execute(&mut *tx).await?;
+    // Quem volta com convite começa sem cargo (senão um moderador expulso voltaria moderador)
+    sqlx::query("DELETE FROM member_roles WHERE user_id = ?").bind(id).execute(&mut *tx).await?;
     tx.commit().await?;
     Ok(())
 }
@@ -540,13 +576,17 @@ pub async fn message(db: &SqlitePool, id: i64) -> Result<Option<Message>> {
     Ok(row.as_ref().map(msg_from_row))
 }
 
-pub async fn edit_message(db: &SqlitePool, id: i64, content: &str) -> Result<Option<Message>> {
-    sqlx::query("UPDATE messages SET content = ?, edited_at = ? WHERE id = ? AND deleted_at IS NULL")
-        .bind(content)
-        .bind(now_ms())
-        .bind(id)
-        .execute(db)
-        .await?;
+/// `hide`: o autor está silenciado, então a mensagem passa a ser oculta (só ele e os admins veem).
+pub async fn edit_message(db: &SqlitePool, id: i64, content: &str, hide: bool) -> Result<Option<Message>> {
+    sqlx::query(
+        "UPDATE messages SET content = ?, edited_at = ?, hidden = (hidden OR ?) WHERE id = ? AND deleted_at IS NULL",
+    )
+    .bind(content)
+    .bind(now_ms())
+    .bind(hide)
+    .bind(id)
+    .execute(db)
+    .await?;
     message(db, id).await
 }
 
@@ -612,4 +652,31 @@ pub async fn read_states(db: &SqlitePool, user_id: i64) -> Result<Vec<ReadState>
         .iter()
         .map(|r| ReadState { channel_id: r.get("channel_id"), last_read_message_id: r.get("last_read_message_id") })
         .collect())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use sha2::{Digest, Sha384};
+
+    /// Banco criado por um executável com as migrações em CRLF (build do Windows)
+    /// precisa abrir num executável com as migrações em LF, e vice-versa.
+    #[tokio::test]
+    async fn abre_banco_com_migracoes_em_outra_quebra_de_linha() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("host.db");
+        let pool = open(&path).await.unwrap();
+        for m in sqlx::migrate!("./migrations").iter() {
+            let crlf = m.sql.replace("\r\n", "\n").replace('\n', "\r\n");
+            sqlx::query("UPDATE _sqlx_migrations SET checksum = ? WHERE version = ?")
+                .bind(Sha384::digest(crlf.as_bytes()).to_vec())
+                .bind(m.version)
+                .execute(&pool)
+                .await
+                .unwrap();
+        }
+        pool.close().await;
+        let pool = open(&path).await.expect("abre mesmo com o checksum da outra quebra de linha");
+        pool.close().await;
+    }
 }

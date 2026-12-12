@@ -594,3 +594,72 @@ async fn dois_servidores_no_mesmo_pc() {
     Session::connect(&inv, &owner, "Dono").await.unwrap();
     r1.shutdown().await;
 }
+
+#[tokio::test]
+async fn expulso_volta_sem_cargo() {
+    let t = setup().await;
+    let inv = t.invite(None, None).await;
+    let mut owner = Session::connect(&t.no_code(), &t.owner, "Marina").await.unwrap();
+    let lucas = Identity::generate();
+    let mut l = Session::connect(&inv, &lucas, "Lucas").await.unwrap();
+    let lucas_id = l.welcome.me.id;
+
+    // Lucas vira moderador
+    owner.send(&ClientMsg::CreateRole { name: "Mod".into(), color: 0, permissions: perm::KICK }).await.unwrap();
+    let ServerMsg::ServerUpdated(info) = expect(&mut owner, |m| matches!(m, ServerMsg::ServerUpdated(_))).await else {
+        unreachable!()
+    };
+    let role = info.roles[0].id;
+    owner.send(&ClientMsg::SetMemberRoles { user_id: lucas_id, roles: vec![role] }).await.unwrap();
+    expect(&mut owner, |m| matches!(m, ServerMsg::MemberUpdated(u) if u.roles == vec![role])).await;
+
+    // Expulso e volta com convite: mesmo usuário, mas sem o cargo
+    owner.send(&ClientMsg::Kick { user_id: lucas_id }).await.unwrap();
+    expect(&mut l, |m| matches!(m, ServerMsg::Removed { .. })).await;
+    let l2 = Session::connect(&inv, &lucas, "Lucas").await.unwrap();
+    assert_eq!(l2.welcome.me.id, lucas_id);
+    assert!(l2.welcome.me.roles.is_empty(), "voltou com cargo: {:?}", l2.welcome.me.roles);
+
+    t.running.shutdown().await;
+}
+
+#[tokio::test]
+async fn silenciado_nao_burla_editando_mensagem_antiga() {
+    let t = setup().await;
+    let inv = t.invite(None, None).await;
+    let mut owner = Session::connect(&t.no_code(), &t.owner, "Marina").await.unwrap();
+    let mut l = Session::connect(&inv, &Identity::generate(), "Lucas").await.unwrap();
+    let mut b = Session::connect(&inv, &Identity::generate(), "Bia").await.unwrap();
+    let lucas_id = l.welcome.me.id;
+    let geral = l.welcome.channels.iter().find(|c| c.kind == ChannelKind::Text).unwrap().id;
+
+    // Mensagem normal, antes do silêncio: todos veem
+    l.send(&ClientMsg::SendMessage { channel_id: geral, content: "oi".into() }).await.unwrap();
+    let ServerMsg::MessageCreated(m) = expect(&mut b, |m| matches!(m, ServerMsg::MessageCreated(_))).await else {
+        unreachable!()
+    };
+    assert!(!m.hidden);
+
+    owner.send(&ClientMsg::Mute { user_id: lucas_id, minutes: 60 }).await.unwrap();
+    expect(&mut owner, |m| matches!(m, ServerMsg::MemberUpdated(u) if u.muted_until.is_some())).await;
+
+    // Silenciado edita a mensagem antiga: a Bia não recebe o texto novo (a mensagem some para ela)
+    l.send(&ClientMsg::EditMessage { message_id: m.id, content: "burlei o silêncio".into() }).await.unwrap();
+    let got = expect(&mut b, |x| {
+        matches!(x, ServerMsg::MessageEdited(y) if y.id == m.id)
+            || matches!(x, ServerMsg::MessageDeleted { message_id, .. } if *message_id == m.id)
+    })
+    .await;
+    assert_eq!(got, ServerMsg::MessageDeleted { channel_id: geral, message_id: m.id });
+    // O autor e o dono veem a edição (oculta)
+    expect(&mut l, |x| matches!(x, ServerMsg::MessageEdited(y) if y.id == m.id && y.hidden)).await;
+    expect(&mut owner, |x| matches!(x, ServerMsg::MessageEdited(y) if y.id == m.id && y.hidden)).await;
+    // E o histórico da Bia não traz a mensagem
+    b.send(&ClientMsg::FetchHistory { channel_id: geral, before: None, limit: 50 }).await.unwrap();
+    let ServerMsg::History { messages, .. } = expect(&mut b, |x| matches!(x, ServerMsg::History { .. })).await else {
+        unreachable!()
+    };
+    assert!(messages.iter().all(|x| x.id != m.id));
+
+    t.running.shutdown().await;
+}

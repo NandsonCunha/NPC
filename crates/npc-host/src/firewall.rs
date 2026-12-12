@@ -8,6 +8,7 @@
 //! No Windows não precisa: o próprio Windows pergunta na primeira vez que o app abre a porta.
 //! Tudo roda numa thread separada, porque a janela de senha espera a pessoa.
 
+#[cfg(target_os = "linux")]
 use std::process::Command;
 use std::sync::{Arc, Mutex};
 
@@ -94,12 +95,14 @@ fn run(cmd: &str, args: &[&str]) -> Result<String, String> {
 }
 
 /// Interfaces que não são a rede de verdade (VPN, containers, máquinas virtuais).
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))] // usada no Linux e nos testes
 fn is_virtual(iface: &str) -> bool {
     ["lo", "docker", "br-", "virbr", "veth", "tailscale", "wg", "tun", "zt"].iter().any(|p| iface.starts_with(p))
 }
 
 /// Zonas do firewalld que cobrem as placas de rede de verdade (Wi-Fi, cabo).
 /// `trusted` já deixa tudo passar.
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))] // usada no Linux e nos testes
 fn zones_to_open(active_zones: &str) -> Vec<String> {
     let mut zones = vec![];
     let mut current: Option<&str> = None;
@@ -174,6 +177,7 @@ fn ufw(port: u16) -> FirewallStatus {
 }
 
 /// Mensagem de erro curta e em português para os casos comuns.
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))] // usada no Linux e nos testes
 fn short(e: &str) -> String {
     let l = e.to_lowercase();
     if l.contains("not authorized") || l.contains("authorization") || l.contains("dismissed") || l.contains("126") {

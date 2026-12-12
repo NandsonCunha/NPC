@@ -53,14 +53,6 @@ impl Changed {
     fn all() -> Self {
         Self { server: true, channels: true, members: true, messages: None }
     }
-    pub fn merge(&mut self, o: Changed) {
-        self.server |= o.server;
-        self.channels |= o.channels;
-        self.members |= o.members;
-        if o.messages.is_some() {
-            self.messages = o.messages;
-        }
-    }
 }
 
 pub struct ServerConn {
@@ -505,6 +497,31 @@ pub fn save_servers(username: &str, data: &AppData) -> anyhow::Result<()> {
 
 // ---------- Servidores hospedados neste app ----------
 
+/// Servidores que um PC hospeda ao mesmo tempo. Parado, cada um custa pouco (~0,5 MB),
+/// mas cada call e tela compartilhada passa pela internet de quem hospeda, e cada servidor
+/// ocupa uma porta (7777, 7778, ...) que o roteador precisa abrir. Entrar em servidores de
+/// outras pessoas não tem limite.
+pub const MAX_HOSTED: usize = 10;
+
+impl AppData {
+    /// Quantos servidores deste PC (ligados ou pausados).
+    pub fn hosted_count(&self) -> usize {
+        self.servers.iter().filter(|s| s.hosted.is_some()).count()
+    }
+
+    /// `Err(mensagem)` se já chegou no limite de servidores hospedados.
+    pub fn can_host_another(&self) -> Result<(), String> {
+        if self.hosted_count() >= MAX_HOSTED {
+            Err(format!(
+                "Você já hospeda {MAX_HOSTED} servidores neste PC, o máximo. Apague um que não usa mais \
+                 (Configurações do servidor → Hospedagem) para criar outro."
+            ))
+        } else {
+            Ok(())
+        }
+    }
+}
+
 /// Onde ficam os servidores criados pelo app: `<dados>/hosts/<id>/`.
 pub fn hosts_root() -> PathBuf {
     data_dir().join("hosts")
@@ -751,6 +768,28 @@ mod tests {
         let mut t = server();
         t.load_cache_from(&path);
         assert_eq!(t.name, "Os Brabos");
+    }
+
+    #[test]
+    fn limite_de_servidores_hospedados() {
+        let mut data = AppData::default();
+        let new = |hosted: bool| {
+            let inv = Invite { host: "127.0.0.1".into(), port: 7777, code: String::new(), fingerprint: [1; 32] };
+            let mut s = ServerConn::new(1, inv, "x".into());
+            s.hosted = hosted.then(|| PathBuf::from("h"));
+            s
+        };
+        // Servidores dos outros não contam
+        for _ in 0..30 {
+            data.servers.push(new(false));
+        }
+        for _ in 0..MAX_HOSTED - 1 {
+            data.servers.push(new(true));
+        }
+        assert!(data.can_host_another().is_ok());
+        data.servers.push(new(true));
+        assert_eq!(data.hosted_count(), MAX_HOSTED);
+        assert!(data.can_host_another().is_err());
     }
 
     #[test]

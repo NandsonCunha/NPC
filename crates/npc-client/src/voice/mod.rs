@@ -183,6 +183,22 @@ fn denoise_frame(state: &mut nnnoiseless::DenoiseState, frame: &mut [f32], clean
     }
 }
 
+/// O erro deixa o aparelho sem funcionar? (senão é passageiro: engasgo, troca de aparelho...)
+fn is_serious(kind: cpal::ErrorKind) -> bool {
+    use cpal::ErrorKind::*;
+    matches!(kind, DeviceNotAvailable | HostUnavailable | PermissionDenied | StreamInvalidated)
+}
+
+/// Erro do áudio durante a call: só o que derruba o aparelho vira aviso na tela;
+/// o resto fica só anotado no `npc-erros.log`.
+fn audio_error(what: &str, e: &cpal::Error) {
+    if is_serious(e.kind()) {
+        crate::errlog::report(format!("{what} parou de funcionar: {e}"));
+    } else {
+        crate::errlog::note(format!("Aviso do áudio ({what}, {:?}): {e}", e.kind()));
+    }
+}
+
 /// Pede buffers de 20 ms (o padrão do ALSA pode passar de 100 ms de atraso).
 fn low_latency(supported: &cpal::SupportedStreamConfig) -> cpal::StreamConfig {
     let mut config = supported.config();
@@ -258,7 +274,7 @@ fn build_input(host: &cpal::Host, shared: Arc<Shared>, send: UnboundedSender<Vec
         }
     };
 
-    let err = |e| crate::errlog::report(format!("Erro no microfone: {e}"));
+    let err = |e: cpal::Error| audio_error("O microfone", &e);
     let stream = match format {
         SampleFormat::F32 => device.build_input_stream::<f32, _, _>(
             config,
@@ -317,7 +333,7 @@ fn build_output(host: &cpal::Host, shared: Arc<Shared>) -> Result<Stream> {
         queue.pop_front().unwrap_or(0.0)
     };
 
-    let err = |e| crate::errlog::report(format!("Erro no alto-falante: {e}"));
+    let err = |e: cpal::Error| audio_error("O alto-falante", &e);
     macro_rules! out_stream {
         ($t:ty) => {
             device.build_output_stream::<$t, _, _>(
@@ -453,5 +469,21 @@ mod volume_tests {
         shared.volumes.lock().unwrap().insert(7, 2.0);
         shared.mix(&mut out);
         assert!(rms(&out) > normal * 1.5, "mais alto");
+    }
+}
+
+#[cfg(test)]
+mod audio_error_tests {
+    use super::*;
+
+    #[test]
+    fn so_o_que_derruba_o_aparelho_vira_aviso() {
+        use cpal::ErrorKind::*;
+        for k in [DeviceNotAvailable, HostUnavailable, PermissionDenied, StreamInvalidated] {
+            assert!(is_serious(k), "{k:?} devia aparecer na tela");
+        }
+        for k in [Xrun, DeviceChanged, DeviceBusy, RealtimeDenied, BackendError] {
+            assert!(!is_serious(k), "{k:?} devia ir só para o log");
+        }
     }
 }

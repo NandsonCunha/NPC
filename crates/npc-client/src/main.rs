@@ -655,8 +655,11 @@ fn main() -> Result<(), slint::PlatformError> {
                 }
                 // Chegou mensagem no canal que estou vendo: marca como lida
                 let viewing = app.get_page() == "server" && app.get_current_server() == idx as i32;
-                if viewing && changed.messages.is_some() && changed.messages == c.data.servers[idx].current_channel {
-                    c.data.servers[idx].mark_read(changed.messages.unwrap());
+                if viewing
+                    && let Some(ch) = changed.messages
+                    && Some(ch) == c.data.servers[idx].current_channel
+                {
+                    c.data.servers[idx].mark_read(ch);
                 }
             }
             if list_changed {
@@ -983,6 +986,10 @@ fn main() -> Result<(), slint::PlatformError> {
             let mut c = ctx.borrow_mut();
             if c.demo {
                 app.set_join_error("No modo demonstração o app não cria servidores.".into());
+                return;
+            }
+            if let Err(e) = c.data.can_host_another() {
+                app.set_join_error(e.into());
                 return;
             }
             let Some(owner) = c.identity.lock().unwrap().as_ref().map(|i| i.public_key()) else { return };

@@ -199,8 +199,8 @@ cargo build --release -p npc-host
 > Prioridade: **P0** = MVP · **P1** = logo depois · **P2** = futuro
 
 ### Identidade
-- [ ] P0: gerar identidade local (par de chaves) na primeira execução
-- [ ] P0: perfil (nome de exibição, avatar)
+- [x] P0: gerar identidade local (par de chaves) no primeiro login (a partir de usuário + senha)
+- [x] P0: perfil (nome de exibição, cor, bio, status) · avatar com foto ainda não
 - [x] P0: login por usuário + senha (recupera a conta em qualquer PC)
 - [ ] P1: status (online, ausente, não perturbe, invisível)
 - [ ] P2: status personalizado e apelido por servidor
@@ -218,7 +218,7 @@ cargo build --release -p npc-host
 
 ### Canais
 - [x] P0: canais de texto
-- [ ] P1: canais de voz (relay pelo host)
+- [x] P1: canais de voz (relay pelo host)
 - [ ] P1: canais privados (permissão por canal)
 - [ ] P2: threads, fórum, anúncios
 
@@ -234,17 +234,17 @@ cargo build --release -p npc-host
 - [ ] P2: DM direta P2P entre amigos, sistema de amigos e bloqueio
 
 ### Voz e vídeo
-- [ ] P1: voz em canal (Opus, P2P mesh, fallback via host)
-- [ ] P1: mutar, ensurdecer, volume por usuário, push-to-talk
-- [ ] P2: supressão de ruído, vídeo, compartilhamento de tela
+- [x] P1: voz em canal (Opus, pelo host) · P2P mesh no M6.5
+- [x] P1: mutar, ensurdecer, volume por usuário · push-to-talk ainda não
+- [x] P2: supressão de ruído e compartilhamento de tela · vídeo da câmera ainda não
 
 ### Cargos e permissões
-- [ ] P0: dono do servidor e permissões básicas
-- [ ] P1: cargos com permissões, cor e hierarquia
+- [x] P0: dono do servidor e permissões básicas
+- [x] P1: cargos com permissões, cor e hierarquia (só o dono modera a moderação)
 
 ### Notificações
-- [ ] P0: contador de não lidas
-- [ ] P1: notificação nativa do sistema, silenciar canal ou servidor
+- [x] P0: contador de não lidas
+- [ ] P1: notificação nativa do sistema, silenciar canal · silenciar servidor ✅
 
 ### Moderação
 - [x] P1: kick e ban (com motivo) e **silenciar** (1h / 6h / 12h), pelo menu ⋯ do membro
@@ -254,8 +254,8 @@ cargo build --release -p npc-host
 - [ ] P2: webhooks, bots, comandos de barra (/)
 
 ### Plataformas
-- [ ] P0: desktop Linux
-- [ ] P1: desktop Windows
+- [x] P0: desktop Linux (AppImage e .tar.gz)
+- [x] P1: desktop Windows
 - [ ] P2: mobile
 
 ---
@@ -382,3 +382,5 @@ cargo build --release -p npc-host
 | 2026-12-05 | **Compartilhar tela** (simples), **protocolo v4**. Na call, o botão de tela abre a escolha do sistema (no Wayland, a janela do KDE/GNOME via portal + PipeWire; no Windows e X11, a tela principal). Vídeo **H.264** (`openh264`, modo "conteúdo de tela"), até **1280×720 a 15 quadros/s**, ~1,5 Mbps, com quadro completo a cada 4 s; captura pela `xcap`. Conversão de cor própria (reduz e converte numa passada: ~4 ms por quadro contra ~30 ms da biblioteca). Cada quadro vai numa **stream QUIC** própria; o host não decodifica, só repassa **para quem clicou em Assistir** (no mesmo canal de voz), e pula quadros de quem está lento até o próximo completo. Selo **AO VIVO** no quadrado da pessoa; assistir mostra a tela no lugar do chat e a call vai para o cantinho. Até **4 telas por canal**. Custo medido: enviar ~4 ms/quadro (≈6% de um núcleo), assistir ~2 ms/quadro (≈3%); o host gasta ~1,5 Mbps de envio por espectador de cada tela. No Linux o app passa a depender de `libpipewire-0.3` (presente nas distribuições atuais). |
 | 2026-12-06 | Correções do teste do v0.2.0: **Linux** volta a compilar (Actions no Ubuntu 24.04 + `libwayland-dev`/`libegl-dev`; o PipeWire 0.3.48 do 22.04 não serve para a captura). **Compartilhar de novo** funciona no Windows (uma thread guarda a captura da tela e só liga/desliga). **Escolher o que compartilhar** no Windows/X11: telas e janelas com miniatura (janelas são capturadas mesmo cobertas). **Assistindo + canal de texto**: o chat aparece e a tela vai para uma janelinha (ampliar/parar). Botão **Assistir** não pisca mais. **Volume**: ajuste automático no microfone (sobe quem fala baixo até 8×, desce quem grita) e limitador suave na mistura. 53 testes. |
 | 2026-12-06 | Correções do teste do v0.2.1, **protocolo v5**. Windows: captura pelo **Windows Graphics Capture** (jogos em tela cheia e janelas de jogos; cada compartilhamento abre e fecha a sua sessão). Tela parada reenvia o último quadro (quem começa a assistir vê na hora). **Quem está assistindo** aparece no quadrado da call (👁 e quantos), na tela aberta e na minha prévia. **Prévia da minha tela** no meu quadrado da call ou numa janelinha (esconder/parar). **Avisos de erro** em vermelho no alto + `npc-erros.log`. Erro de conexão mostra o endereço tentado. Dois servidores no mesmo PC: o segundo não pega mais a mesma porta só em IPv4. |
+| 2026-12-12 | Correções do teste do v0.2.2 e da revisão do código (primeira vez compilando e testando **no Windows de verdade**). **P14/P15**: captura do Windows trocada por **DXGI Desktop Duplication própria**: sem a borda amarela em nenhum Windows; a imagem é reduzida para 720p e convertida para NV12 **na placa de vídeo** (Video Processor do D3D11) e só ela vem para a memória, por um rodízio de 3 texturas (a CPU nunca espera a placa); recria a duplicação quando o jogo entra/sai de tela cheia (`ACCESS_LOST`); janela = recorte da área dela na tela (mostra o que estiver na frente); a WGC fica de plano B se o DXGI não abrir. O cursor do mouse não aparece. **P16**: a escolha de tela descartava todas as janelas quando o Windows dava erro ao consultar tamanho/minimizada; agora mostra mesmo assim e anota no `npc-erros.log` quantas janelas viu e por que descartou cada uma. **P17**: só erro que derruba o microfone/alto-falante vira aviso na tela; engasgos e troca de aparelho vão só para o log. **Permissões**: quem é expulso/banido volta sem os cargos de antes; silenciado que edita uma mensagem antiga não burla mais o silêncio (a edição fica oculta e a mensagem some para os outros); apagar mensagem oculta não avisa quem nunca a viu; comandos de quem acabou de ser removido são ignorados. **Banco**: migrações com quebra de linha diferente (CRLF do build do Windows × LF) não impedem mais o servidor de ligar; `.gitattributes` fixa LF nos `.sql`. 62 testes. |
+| 2026-12-12 | **Limite de 10 servidores hospedados por PC** (`MAX_HOSTED`, ao criar e ao restaurar backup; entrar em servidores dos outros continua sem limite). Medido: parado, 1 servidor = 13 MB no processo, 10 = 18 MB (~0,5 MB cada); a partir de ~20 acabavam as portas 7777–7796 com erro técnico, agora a mensagem explica. Limpeza: removidos `Changed::merge` e `Hub::online_count` (sem uso) e a dependência `dirs` do app; comentários "só o dono" atualizados para as permissões de cargo; checklist de funcionalidades marcado com o que já existe. Exemplo `many_hosts` para medir. |

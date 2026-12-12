@@ -1,5 +1,6 @@
 # Build
 /target/
+/target-*/
 
 # Saídas temporárias das ferramentas de dev
 *.ppm

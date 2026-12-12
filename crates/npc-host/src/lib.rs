@@ -200,6 +200,10 @@ pub fn invite(address: &str, port: u16, code: &str, fingerprint: [u8; 32]) -> In
     Invite { host: address.to_string(), port, code: code.to_string(), fingerprint }
 }
 
+/// Portas tentadas a partir da padrão (7777..7796). Folga em relação ao limite de servidores
+/// hospedados do app (10), para outros programas ou um segundo NPC no mesmo PC.
+pub const PORT_RANGE: u16 = 20;
+
 /// Liga o host tentando a porta preferida e, se estiver ocupada, as próximas.
 /// Escuta em IPv6+IPv4 (`::`); se o PC não tiver IPv6, só IPv4.
 ///
@@ -221,14 +225,19 @@ pub async fn start_on_free_port(dir: &Path, preferred: u16) -> Result<Running> {
             tokio::time::sleep(std::time::Duration::from_millis(500)).await;
         }
     }
-    for port in std::iter::once(base).chain(npc_common::protocol::DEFAULT_PORT..npc_common::protocol::DEFAULT_PORT + 20)
-    {
+    let range = npc_common::protocol::DEFAULT_PORT..npc_common::protocol::DEFAULT_PORT + PORT_RANGE;
+    for port in std::iter::once(base).chain(range.clone()) {
         match start(dir, SocketAddr::new(ip, port)).await {
             Ok(r) => return Ok(r),
             Err(e) => last_err = Some(e),
         }
     }
-    Err(last_err.unwrap_or_else(|| anyhow::anyhow!("nenhuma porta livre")))
+    let why = last_err.map(|e| format!("{e:#}")).unwrap_or_default();
+    Err(anyhow::anyhow!(
+        "todas as portas do NPC ({} a {}) estão ocupadas (outros servidores ou outro programa). Último erro: {why}",
+        range.start,
+        range.end - 1
+    ))
 }
 
 /// Explica para quem o endereço funciona.

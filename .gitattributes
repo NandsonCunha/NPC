@@ -1,0 +1,3 @@
+# As migrações do SQLite entram no executável e o sqlx confere o checksum do texto:
+# a quebra de linha precisa ser a mesma em todo checkout (Windows, Linux e CI).
+*.sql text eol=lf

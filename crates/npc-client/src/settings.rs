@@ -467,6 +467,7 @@ pub fn install(ui: &AppWindow, ctx: &Rc<RefCell<Ctx>>) {
 fn restore(ui: &AppWindow, c: &mut Ctx, bytes: &[u8]) -> anyhow::Result<()> {
     let app = ui.global::<AppState>();
     let me = c.identity.lock().unwrap().as_ref().map(|i| i.public_key()).ok_or_else(|| anyhow::anyhow!("sem conta"))?;
+    c.data.can_host_another().map_err(|e| anyhow::anyhow!(e))?;
     let net = c.net.as_ref().ok_or_else(|| anyhow::anyhow!("rede indisponível"))?;
     let dir = new_host_dir();
     let undo = |e: anyhow::Error| {

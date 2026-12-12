@@ -314,10 +314,6 @@ impl Hub {
         }
         Ok(())
     }
-
-    pub async fn online_count(&self) -> usize {
-        self.clients.lock().await.len()
-    }
 }
 
 /// Aceita conexões até o endpoint ser fechado.
@@ -505,6 +501,10 @@ async fn handle_connection(incoming: quinn::Incoming, hub: Arc<Hub>) -> Result<(
             Ok(None) => break Ok(()),
             Err(e) => break Err(e),
         };
+        // Expulso/banido/saiu: a conexão ainda fecha em alguns ms, mas nada mais é aceito dela
+        if !hub.clients.lock().await.contains_key(&conn_id) {
+            break Ok(());
+        }
         if !limiter.allow() {
             let _ = tx.send(err(ErrorCode::RateLimited, "calma! muitas mensagens em pouco tempo"));
             continue;
@@ -630,9 +630,19 @@ async fn handle_command(
                     format!("a mensagem precisa ter de 1 a {MAX_MESSAGE_CHARS} caracteres"),
                 ));
             };
-            if let Some(m) = db::edit_message(&hub.db, message_id, &content).await? {
-                let (hidden, author) = (m.hidden, m.author_id);
-                hub.broadcast_visible(ServerMsg::MessageEdited(m), hidden, author).await;
+            // Silenciado: a edição também fica oculta. Para quem não vê ocultas, a mensagem
+            // some (como se fosse apagada); o autor não é avisado, como no resto do silêncio.
+            let muted = db::user_by_id(&hub.db, user_id).await?.is_some_and(|u| u.is_muted());
+            if let Some(m) = db::edit_message(&hub.db, message_id, &content, muted).await? {
+                let became_hidden = m.hidden && !old.hidden;
+                let (channel_id, author) = (m.channel_id, m.author_id);
+                for c in hub.clients.lock().await.values() {
+                    if !m.hidden || c.is_admin || c.user_id == author {
+                        let _ = c.tx.send(ServerMsg::MessageEdited(m.clone()));
+                    } else if became_hidden {
+                        let _ = c.tx.send(ServerMsg::MessageDeleted { channel_id, message_id });
+                    }
+                }
             }
         }
         ClientMsg::DeleteMessage { message_id } => {
@@ -644,7 +654,9 @@ async fn handle_command(
             }
             if old.content.is_some() {
                 db::delete_message(&hub.db, message_id).await?;
-                hub.broadcast(ServerMsg::MessageDeleted { channel_id: old.channel_id, message_id }).await;
+                // Mensagem oculta: quem nunca a viu também não fica sabendo que foi apagada
+                let deleted = ServerMsg::MessageDeleted { channel_id: old.channel_id, message_id };
+                hub.broadcast_visible(deleted, old.hidden, old.author_id).await;
             }
         }
         ClientMsg::FetchHistory { channel_id, before, limit } => {

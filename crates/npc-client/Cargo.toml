@@ -12,7 +12,6 @@ npc-common = { workspace = true }
 # Host embutido: "Criar servidor" roda o servidor dentro do próprio app
 npc-host = { path = "../npc-host" }
 anyhow = { workspace = true }
-dirs = { workspace = true }
 chrono = { workspace = true }
 slint = { workspace = true }
 tokio = { workspace = true }
@@ -40,6 +39,9 @@ windows = { version = "0.62", features = [
     "Graphics_DirectX_Direct3D11",
     "Win32_Foundation",
     "Win32_Graphics_Gdi",
+    "Win32_Graphics_Dwm",
+    "Win32_UI_WindowsAndMessaging",
+    "Win32_UI_HiDpi",
     "Win32_Graphics_Direct3D",
     "Win32_Graphics_Direct3D11",
     "Win32_Graphics_Dxgi",
